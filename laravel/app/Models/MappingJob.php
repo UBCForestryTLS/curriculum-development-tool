@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class MappingJob extends Model
 {
@@ -47,5 +48,10 @@ class MappingJob extends Model
     public function requester(): BelongsTo
     {
         return $this->belongsTo(User::class, 'requested_by');
+    }
+
+    public function results(): HasMany
+    {
+        return $this->hasMany(MappingJobResult::class, 'job_id', 'job_id');
     }
 }
