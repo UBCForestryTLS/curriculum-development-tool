@@ -29,6 +29,8 @@ class ProcessMappingJobTest extends TestCase
             'timeout' => 35, 'connect_timeout' => 5,
         ]]);
         Http::preventStrayRequests();
+        // Keep queue delays predictable. We advance this clock instead of sleeping.
+        $this->freezeTime();
     }
 
     public function test_dispatch_uses_the_background_queue_after_commit(): void
@@ -143,6 +145,121 @@ class ProcessMappingJobTest extends TestCase
         }
     }
 
+    public function test_lost_responses_reuse_the_job_and_check_progress_before_running_again(): void
+    {
+        $job = $this->createMappingJob();
+        // Creation loses its response, then a batch times out even though AWS finishes the work.
+        Http::fakeSequence()->pushFailedConnection()
+            ->push($this->jobSummary($job, 'pending'))->pushStatus(504)
+            ->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1));
+
+        ProcessMappingJob::dispatch($job->job_id);
+        $this->runWorker();
+        $this->assertSame('pending', $job->fresh()->status);
+        $this->advanceToNextAttempt(5);
+        $this->runWorker();
+        $this->assertSame('in_progress', $job->fresh()->status);
+        $this->advanceToNextAttempt(10);
+        $this->runWorker();
+
+        $this->assertDatabaseHas('mapping_jobs', [
+            'job_id' => $job->job_id, 'status' => 'importing',
+            'processed_pairs' => 2, 'mapped_pairs' => 1, 'errored_pairs' => 0,
+        ]);
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        $url = 'https://mapping.example.test/jobs/'.$job->job_id;
+        // Both creation attempts must use the original inputs, and recovery must not run another batch.
+        Http::assertSentInOrder([
+            fn ($request) => $request->method() === 'POST' && $request->url() === 'https://mapping.example.test/jobs'
+                && $request->data() === $job->input_snapshot,
+            fn ($request) => $request->method() === 'POST' && $request->url() === 'https://mapping.example.test/jobs'
+                && $request->data() === $job->input_snapshot,
+            fn ($request) => $request->method() === 'POST' && $request->url() === $url.'/run',
+            fn ($request) => $request->method() === 'GET' && $request->url() === $url,
+        ]);
+        Http::assertSentCount(4);
+    }
+
+    #[TestWith([[503, 503, 503], [5, 10]])]
+    #[TestWith([[409, 409, 409, 409, 409, 409, 409], [15, 15, 15, 15, 15, 15]])]
+    #[TestWith([[503, 409, 503, 409, 503], [5, 15, 10, 15]])]
+    #[TestWith([[200, 200, 200], [5, 10]])]
+    public function test_retries_and_lock_waits_stop_without_erasing_progress(array $statuses, array $delays): void
+    {
+        $job = $this->createMappingJob('in_progress');
+        $job->update(['processed_pairs' => 1, 'mapped_pairs' => 1]);
+        $progress = $this->jobSummary($job, 'in_progress', processed: 1, mapped: 1);
+        $sequence = Http::fakeSequence();
+        // Status reads succeed, but no new pairs finish. Even a 200 batch response must not loop forever.
+        foreach ($statuses as $status) {
+            $sequence->push($progress);
+            if ($status === 200) {
+                $sequence->push($progress);
+            } else {
+                $sequence->push(['detail' => ['action' => $status === 409 ? 'wait' : 'retry']], $status);
+            }
+        }
+
+        ProcessMappingJob::dispatch($job->job_id);
+        foreach ($delays as $delay) {
+            $this->runWorker();
+            $this->assertSame('in_progress', $job->fresh()->status);
+            $this->advanceToNextAttempt($delay);
+        }
+        $this->runWorker();
+
+        $this->assertDatabaseHas('mapping_jobs', [
+            'job_id' => $job->job_id, 'status' => 'failed',
+            'processed_pairs' => 1, 'mapped_pairs' => 1, 'errored_pairs' => 0,
+        ]);
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        Http::assertSentCount(count($statuses) * 2);
+    }
+
+    #[TestWith([401])]
+    #[TestWith([503])]
+    public function test_permanent_api_errors_stop_immediately_and_keep_progress(int $status): void
+    {
+        $job = $this->createMappingJob('in_progress');
+        $job->update(['processed_pairs' => 1, 'mapped_pairs' => 1]);
+        // A 503 can be a permanent setup problem too. Respect the API's stop instruction.
+        Http::fakeSequence()->push(['detail' => ['action' => 'stop']], $status);
+
+        ProcessMappingJob::dispatch($job->job_id);
+        $this->runWorker();
+
+        $this->assertDatabaseHas('mapping_jobs', [
+            'job_id' => $job->job_id, 'status' => 'failed',
+            'processed_pairs' => 1, 'mapped_pairs' => 1, 'errored_pairs' => 0,
+        ]);
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        Http::assertSentCount(1);
+    }
+
+    #[TestWith(['retry', 503, 5])]
+    #[TestWith(['wait', 409, 15])]
+    public function test_new_progress_resets_the_retry_and_wait_limits(string $action, int $status, int $delay): void
+    {
+        $job = $this->createMappingJob('in_progress');
+        Http::fakeSequence()->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
+            ->push(['detail' => ['action' => $action]], $status)
+            ->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1));
+        // Start at both limits. Discovering new saved progress should allow another retry or wait.
+        $worker = new ProcessMappingJob($job->job_id);
+        $worker->failureCount = 2;
+        $worker->lockWaitCount = 6;
+        dispatch($worker);
+        $this->runWorker();
+        $this->assertSame(1, $job->fresh()->processed_pairs);
+        $this->advanceToNextAttempt($delay);
+        $this->runWorker();
+
+        $this->assertSame('importing', $job->fresh()->status);
+        $this->assertSame(2, $job->fresh()->processed_pairs);
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        Http::assertSentCount(3);
+    }
+
     private function createMappingJob(string $status = 'pending'): MappingJob
     {
         $course = Course::factory()->create();
@@ -178,5 +295,13 @@ class ProcessMappingJobTest extends TestCase
     private function runWorker(): void
     {
         $this->app->make('queue.worker')->runNextJob('mapping', 'mapping', new WorkerOptions(sleep: 0));
+    }
+
+    private function advanceToNextAttempt(int $seconds): void
+    {
+        // sole() also checks that we queued exactly one next attempt.
+        $queued = DB::table('jobs')->where('queue', 'mapping')->sole();
+        $this->assertSame(now()->getTimestamp() + $seconds, (int) $queued->available_at);
+        $this->travel($seconds)->seconds();
     }
 }
