@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Exceptions\MappingApiException;
 use App\Models\MappingJob;
 use App\Services\MappingApiClient;
+use App\Services\MappingJobResultImporter;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -32,22 +33,37 @@ class ProcessMappingJob implements ShouldQueue
     // Keep these in the queued payload so limits survive separate worker executions.
     public int $failureCount = 0;
     public int $lockWaitCount = 0;
+    public bool $importResults = false;
+    public ?string $resultsCursor = null;
+    public array $seenResultsCursors = [];
 
     public function __construct(public string $jobId)
     {
-        // Queue the ID and retry counts. Inputs stay in our database and credentials stay in config.
+        // Queue the ID and continuation state. Inputs stay in our database and credentials stay in config.
         $this->onConnection('mapping');
         $this->onQueue('mapping');
     }
 
-    /** Process at most one batch, then queue another execution if pairs remain. */
-    public function handle(MappingApiClient $client): void
+    /** Run one batch or import one results page, then queue the next step if needed. */
+    public function handle(MappingApiClient $client, MappingJobResultImporter $importer): void
     {
         // Workers must share the cache store for this lock. The API also has its own batch lock.
         // If another worker owns this job, let that worker save progress and queue the next batch.
-        $nextDelay = Cache::lock('mapping-job:'.$this->jobId, 90)->get(function () use ($client) {
+        $nextDelay = Cache::lock('mapping-job:'.$this->jobId, 90)->get(function () use ($client, $importer) {
             try {
-                return $this->processBatch($client) ? 1 : null;
+                $job = MappingJob::find($this->jobId);
+                if (!$job || !in_array($job->status, MappingJob::ACTIVE_STATUSES, true)) {
+                    return null;
+                }
+                if ($job->status === 'importing' || $this->importResults) {
+                    return $this->importResultsPage($job, $importer) ? 1 : null;
+                }
+
+                $this->processBatch($job, $client);
+                // Read available outcomes between batches. Once AWS finishes, this starts a fresh final pass.
+                $this->importResults = true;
+
+                return 1;
             } catch (MappingApiException $exception) {
                 return $this->retryDelay($exception);
             }
@@ -59,18 +75,16 @@ class ProcessMappingJob implements ShouldQueue
             $next = new self($this->jobId);
             $next->failureCount = $this->failureCount;
             $next->lockWaitCount = $this->lockWaitCount;
+            $next->importResults = $this->importResults;
+            $next->resultsCursor = $this->resultsCursor;
+            $next->seenResultsCursors = $this->seenResultsCursors;
             dispatch($next->delay($nextDelay));
         }
     }
 
-    /** Check saved progress, run one batch if needed, and report whether work remains. */
-    private function processBatch(MappingApiClient $client): bool
+    /** Check saved progress and run one batch if AWS still has unfinished pairs. */
+    private function processBatch(MappingJob $job, MappingApiClient $client): void
     {
-        $job = MappingJob::find($this->jobId);
-        if (!$job || !in_array($job->status, ['pending', 'in_progress'], true)) {
-            return false;
-        }
-
         if ($job->status === 'pending') {
             // Reuse the saved UUID and inputs if creation succeeded but its response was lost.
             $progress = $client->createJob($job->input_snapshot);
@@ -80,20 +94,58 @@ class ProcessMappingJob implements ShouldQueue
         }
         $this->saveProgress($job, $progress);
         if ($job->status === 'importing') {
-            return false;
+            return;
         }
 
         $finishedPairs = $job->processed_pairs + $job->errored_pairs;
         $this->saveProgress($job, $client->runBatch($job->job_id));
         if ($job->status === 'importing') {
-            return false;
+            return;
         }
         // Don't keep scheduling successful HTTP responses that never finish any pairs.
         if ($job->processed_pairs + $job->errored_pairs <= $finishedPairs) {
             throw new MappingApiException('Mapping batch made no progress.', 'retry');
         }
+    }
 
-        return true;
+    /** Import one page per execution so a large job cannot spend the worker's whole timeout on pagination. */
+    private function importResultsPage(MappingJob $job, MappingJobResultImporter $importer): bool
+    {
+        $page = $importer->importPage($job, $this->resultsCursor, $this->seenResultsCursors);
+        if ($page['imported_count'] > 0) {
+            // New saved rows count as progress too. Re-reading the same rows must not reset retry limits.
+            $this->failureCount = 0;
+            $this->lockWaitCount = 0;
+        }
+
+        $this->resultsCursor = $page['next_cursor'];
+        if ($this->resultsCursor !== null) {
+            // Carry the cursor across executions, including empty pages. Hashes let us catch cursor cycles
+            // without putting another full copy of every cursor in the queued payload.
+            $this->seenResultsCursors[hash('sha256', $this->resultsCursor)] = true;
+
+            return true;
+        }
+
+        // Every new pass starts over. A pair skipped on an earlier page may have finished since then.
+        $this->seenResultsCursors = [];
+        if ($job->status !== 'importing') {
+            $this->importResults = false;
+
+            return true;
+        }
+
+        // AWS finishing is not enough: all outcomes, including no-matches and errors, must be saved here.
+        // If a final read is incomplete, bounded retries repeat that read without running more inference.
+        if ($job->results()->count() !== $job->total_pairs
+            || $job->results()->where('processed', true)->count() !== $job->processed_pairs
+            || $job->results()->whereJsonLength('mapping_scales', '>', 0)->count() !== $job->mapped_pairs
+            || $job->results()->where('processed', false)->count() !== $job->errored_pairs) {
+            throw new MappingApiException('Mapping results do not match the finished job counts.', 'retry');
+        }
+        $job->update(['status' => $job->errored_pairs > 0 ? 'failed' : 'completed']);
+
+        return false;
     }
 
     /** Choose a bounded delay, or let Laravel fail the job when we must stop. */
@@ -137,7 +189,7 @@ class ProcessMappingJob implements ShouldQueue
         }
 
         // API status "failed" means processing finished with pair errors. Import those too.
-        // Local "failed" is reserved here for a worker that stopped before reaching that stage.
+        // Keep the local job active until those outcomes have been imported too.
         $madeProgress = $finishedPairs > $job->processed_pairs + $job->errored_pairs;
         $job->update([
             'status' => $finished ? 'importing' : 'in_progress',
@@ -154,11 +206,11 @@ class ProcessMappingJob implements ShouldQueue
         }
     }
 
-    /** Keep the last saved counts when queue processing fails or times out. */
+    /** Keep saved progress and results when processing or importing fails or times out. */
     public function failed(?Throwable $exception): void
     {
         MappingJob::where('job_id', $this->jobId)
-            ->whereIn('status', ['pending', 'in_progress'])
+            ->whereIn('status', MappingJob::ACTIVE_STATUSES)
             ->update(['status' => 'failed']);
     }
 }

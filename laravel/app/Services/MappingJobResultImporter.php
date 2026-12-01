@@ -17,44 +17,54 @@ class MappingJobResultImporter
         $cursor = null;
         $seenCursors = [];
         $importedCount = 0;
-        $inputs = $job->input_snapshot;
 
         do {
-            $page = $this->client->getResultsPage($job->job_id, $cursor);
-            $this->validatePage($job, $page);
+            $page = $this->importPage($job, $cursor, $seenCursors);
+            $importedCount += $page['imported_count'];
             $nextCursor = $page['next_cursor'];
-            if ($nextCursor !== null && isset($seenCursors[$nextCursor])) {
-                throw new MappingApiException('Mapping API repeated a results cursor.');
-            }
-
-            // Validate the whole page before writing any of it. Check against the saved inputs,
-            // since the course's outcomes or mapping levels may have been edited while AWS was working.
-            $results = array_map(fn ($result) => $this->validateResult($result, $inputs), $page['results']);
-            $importedCount += DB::transaction(function () use ($job, $results) {
-                $savedCount = 0;
-                foreach ($results as $result) {
-                    // A pair's saved outcome is final. Repeated pages reuse it; failed-pair retries use a new job.
-                    $saved = $job->results()->firstOrCreate([
-                        'clo_id' => $result['clo_id'],
-                        'plo_id' => $result['plo_id'],
-                    ], $result);
-                    if ($saved->wasRecentlyCreated) {
-                        $savedCount++;
-                    }
-                }
-
-                return $savedCount;
-            });
 
             // Keep earlier pages if a later request fails. An empty page can still have more pages after it.
             $cursor = $nextCursor;
             if ($cursor !== null) {
-                $seenCursors[$cursor] = true;
+                $seenCursors[hash('sha256', $cursor)] = true;
             }
         } while ($cursor !== null);
 
         // Reaching the last page only finishes this read. The worker will decide when the job is complete.
         return $importedCount;
+    }
+
+    /** Save one page and return its new row count and cursor, so a worker can continue later. */
+    public function importPage(MappingJob $job, ?string $cursor = null, array $seenCursors = []): array
+    {
+        $page = $this->client->getResultsPage($job->job_id, $cursor);
+        $this->validatePage($job, $page);
+        $nextCursor = $page['next_cursor'];
+        if ($nextCursor !== null && ($nextCursor === $cursor || isset($seenCursors[hash('sha256', $nextCursor)]))) {
+            throw new MappingApiException('Mapping API repeated a results cursor.');
+        }
+
+        // Validate the whole page before writing any of it. Check against the saved inputs,
+        // since the course's outcomes or mapping levels may have been edited while AWS was working.
+        $inputs = $job->input_snapshot;
+        $results = array_map(fn ($result) => $this->validateResult($result, $inputs), $page['results']);
+        $importedCount = DB::transaction(function () use ($job, $results) {
+            $savedCount = 0;
+            foreach ($results as $result) {
+                // A pair's saved outcome is final. Repeated pages reuse it; failed-pair retries use a new job.
+                $saved = $job->results()->firstOrCreate([
+                    'clo_id' => $result['clo_id'],
+                    'plo_id' => $result['plo_id'],
+                ], $result);
+                if ($saved->wasRecentlyCreated) {
+                    $savedCount++;
+                }
+            }
+
+            return $savedCount;
+        });
+
+        return ['imported_count' => $importedCount, 'next_cursor' => $nextCursor];
     }
 
     /** Check that this is a results page for the local job before trusting its contents or cursor. */
