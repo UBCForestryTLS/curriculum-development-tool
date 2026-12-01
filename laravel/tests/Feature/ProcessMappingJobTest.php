@@ -11,9 +11,11 @@ use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Queue\WorkerOptions;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\TestWith;
+use RuntimeException;
 use Tests\TestCase;
 
 class ProcessMappingJobTest extends TestCase
@@ -84,6 +86,8 @@ class ProcessMappingJobTest extends TestCase
         $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame(1, $job->results()->count());
+        // Imported rows aren't suggestions yet. Wait until the final import is complete.
+        $this->assertDatabaseMissing('outcome_map_ai_suggestions', ['l_outcome_id' => $this->cloId]);
         $savedId = $job->results()->sole()->id;
         Http::assertSentCount(3);
         $this->advanceToNextAttempt(1);
@@ -97,10 +101,15 @@ class ProcessMappingJobTest extends TestCase
             'job_id' => $job->job_id, 'status' => 'importing',
             'processed_pairs' => 2, 'mapped_pairs' => 1, 'errored_pairs' => 0,
         ]);
+        $this->assertDatabaseMissing('outcome_map_ai_suggestions', ['l_outcome_id' => $this->cloId]);
         // AWS has finished, but Laravel must make a fresh pass before marking its job complete.
         $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame('completed', $job->fresh()->status);
+        $this->assertDatabaseHas('outcome_map_ai_suggestions', [
+            'l_outcome_id' => $this->cloId, 'pl_outcome_id' => $this->ploIds[0], 'map_scale_id' => $this->levelId,
+        ]);
+        $this->assertDatabaseMissing('outcome_maps', ['l_outcome_id' => $this->cloId]);
         $this->assertSame(2, $job->results()->count());
         $this->assertSame($savedId, $job->results()->where('plo_id', $this->ploIds[0])->sole()->id);
         $this->assertSame([], $job->results()->where('plo_id', $this->ploIds[1])->sole()->mapping_scales);
@@ -124,6 +133,8 @@ class ProcessMappingJobTest extends TestCase
     public function test_finished_api_jobs_go_to_importing_without_another_batch(string $status, int $processed, int $errors): void
     {
         $job = $this->createMappingJob('in_progress');
+        $oldSuggestion = ['l_outcome_id' => $this->cloId, 'pl_outcome_id' => $this->ploIds[1], 'map_scale_id' => $this->levelId];
+        DB::table('outcome_map_ai_suggestions')->insert($oldSuggestion);
         // A finished API job with pair errors still has outcomes we need to import.
         $progress = $this->jobSummary($job, $status, processed: $processed, mapped: 1, errors: $errors);
         $secondResult = $this->pairResult([
@@ -147,10 +158,59 @@ class ProcessMappingJobTest extends TestCase
         $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame($status, $job->fresh()->status);
+        $this->assertDatabaseHas('outcome_map_ai_suggestions', [...$oldSuggestion, 'pl_outcome_id' => $this->ploIds[0]]);
+        // A saved error leaves its old suggestion alone; a successful no-match replaces it.
+        if ($errors > 0) {
+            $this->assertDatabaseHas('outcome_map_ai_suggestions', $oldSuggestion);
+        } else {
+            $this->assertDatabaseMissing('outcome_map_ai_suggestions', $oldSuggestion);
+        }
         $this->assertSame(2, $job->results()->count());
         $this->assertSame($secondResult['error'], $job->results()->where('plo_id', $this->ploIds[1])->sole()->error);
         Http::assertSentCount(2);
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+    }
+
+    #[TestWith(['changed inputs'])]
+    #[TestWith(['final status save'])]
+    public function test_application_failures_keep_imported_results_and_existing_suggestions(string $failure): void
+    {
+        $job = $this->createMappingJob('importing');
+        $job->update(['processed_pairs' => 2, 'mapped_pairs' => 1]);
+        MappingScale::firstOrCreate(['map_scale_id' => 0], [
+            'title' => 'Not Applicable', 'abbreviation' => 'N/A', 'description' => 'No match.', 'colour' => '#ffffff',
+        ]);
+        $pair = ['l_outcome_id' => $this->cloId, 'pl_outcome_id' => $this->ploIds[0]];
+        DB::table('outcome_map_ai_suggestions')->insert([...$pair, 'map_scale_id' => 0]);
+        $before = DB::table('outcome_map_ai_suggestions')->where('l_outcome_id', $this->cloId)->get()->toArray();
+        $noMatch = $this->pairResult(['plo_id' => $this->ploIds[1], 'mapping_scales' => [], 'explanation' => 'No match.']);
+        Http::fakeSequence()->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1)
+            + ['results' => [$this->pairResult(), $noMatch], 'next_cursor' => null]);
+
+        $suggestionsWrittenBeforeStatus = false;
+        if ($failure === 'changed inputs') {
+            $job->course->learningOutcomes()->update(['l_outcome' => 'Changed since the job started.']);
+        } else {
+            // Fail at the final status save, after suggestions should have been written. Both must roll back.
+            Event::listen('eloquent.updating: '.MappingJob::class, function (MappingJob $finishingJob) use ($pair, &$suggestionsWrittenBeforeStatus) {
+                if ($finishingJob->status === 'completed') {
+                    $suggestionsWrittenBeforeStatus = DB::table('outcome_map_ai_suggestions')
+                        ->where([...$pair, 'map_scale_id' => $this->levelId])->exists();
+                    throw new RuntimeException('Simulate a failed final status save.');
+                }
+            });
+        }
+
+        ProcessMappingJob::dispatch($job->job_id);
+        $this->runWorker();
+
+        $this->assertSame($failure === 'final status save', $suggestionsWrittenBeforeStatus);
+        $this->assertSame('failed', $job->fresh()->status);
+        $this->assertSame(2, $job->results()->count());
+        $this->assertEquals($before, DB::table('outcome_map_ai_suggestions')->where('l_outcome_id', $this->cloId)->get()->toArray());
+        // Neither failure should queue another attempt or ask AWS to process the pairs again.
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        Http::assertSentCount(1);
     }
 
     #[TestWith(['completed'])]
