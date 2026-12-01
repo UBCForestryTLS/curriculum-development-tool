@@ -49,14 +49,22 @@ class ProcessMappingJobTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_each_execution_runs_one_batch_and_saves_progress_until_importing(): void
+    public function test_each_execution_runs_one_batch_or_imports_one_page_until_complete(): void
     {
         $job = $this->createMappingJob();
+        $mapped = $this->pairResult();
+        $noMatch = $this->pairResult(['plo_id' => 2, 'mapping_scales' => [], 'explanation' => 'No match.']);
         Http::fakeSequence()
             ->push($this->jobSummary($job, 'pending'))
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
+            ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1)
+                + ['results' => [$mapped], 'next_cursor' => 'later-pairs'])
+            ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1)
+                + ['results' => [], 'next_cursor' => null])
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
-            ->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1));
+            ->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1))
+            ->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1)
+                + ['results' => [$mapped, $noMatch], 'next_cursor' => null]);
 
         ProcessMappingJob::dispatch($job->job_id);
         $this->runWorker();
@@ -67,23 +75,43 @@ class ProcessMappingJobTest extends TestCase
         $this->assertSame(1, DB::table('jobs')->where('queue', 'mapping')->count());
         Http::assertSentCount(2);
 
-        // Advance past the queue delay without sleeping. The next execution must reuse the same job.
-        $this->travel(2)->seconds();
+        // Save partial results now, but leave the next page for a separate queue execution.
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+        $this->assertSame(1, $job->results()->count());
+        $savedId = $job->results()->sole()->id;
+        Http::assertSentCount(3);
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+        $this->assertSame('in_progress', $job->fresh()->status);
+        Http::assertSentCount(4);
+
+        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertDatabaseHas('mapping_jobs', [
             'job_id' => $job->job_id, 'status' => 'importing',
             'processed_pairs' => 2, 'mapped_pairs' => 1, 'errored_pairs' => 0,
         ]);
+        // AWS has finished, but Laravel must make a fresh pass before marking its job complete.
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+        $this->assertSame('completed', $job->fresh()->status);
+        $this->assertSame(2, $job->results()->count());
+        $this->assertSame($savedId, $job->results()->where('plo_id', 1)->sole()->id);
+        $this->assertSame([], $job->results()->where('plo_id', 2)->sole()->mapping_scales);
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
         $url = 'https://mapping.example.test/jobs/'.$job->job_id;
         Http::assertSentInOrder([
             fn ($request) => $request->method() === 'POST' && $request->url() === 'https://mapping.example.test/jobs'
                 && $request->data() === $job->input_snapshot,
             fn ($request) => $request->method() === 'POST' && $request->url() === $url.'/run',
+            fn ($request) => $request->method() === 'GET' && $request->url() === $url.'/results?limit=50',
+            fn ($request) => $request->method() === 'GET' && $request['cursor'] === 'later-pairs',
             fn ($request) => $request->method() === 'GET' && $request->url() === $url,
             fn ($request) => $request->method() === 'POST' && $request->url() === $url.'/run',
+            fn ($request) => $request->method() === 'GET' && $request->url() === $url.'/results?limit=50',
         ]);
-        Http::assertSentCount(4);
+        Http::assertSentCount(7);
     }
 
     #[TestWith(['completed', 2, 0])]
@@ -92,7 +120,14 @@ class ProcessMappingJobTest extends TestCase
     {
         $job = $this->createMappingJob('in_progress');
         // A finished API job with pair errors still has outcomes we need to import.
-        Http::fakeSequence()->push($this->jobSummary($job, $status, processed: $processed, mapped: 1, errors: $errors));
+        $progress = $this->jobSummary($job, $status, processed: $processed, mapped: 1, errors: $errors);
+        $secondResult = $this->pairResult([
+            'plo_id' => 2, 'processed' => $errors === 0, 'mapping_scales' => [],
+            'explanation' => $errors === 0 ? 'No match.' : null,
+            'error' => $errors === 0 ? null : 'Invalid model response.',
+        ]);
+        Http::fakeSequence()->push($progress)
+            ->push($progress + ['results' => [$this->pairResult(), $secondResult], 'next_cursor' => null]);
 
         ProcessMappingJob::dispatch($job->job_id);
         $this->runWorker();
@@ -104,10 +139,15 @@ class ProcessMappingJobTest extends TestCase
         Http::assertSentCount(1);
         Http::assertSent(fn ($request) => $request->method() === 'GET'
             && $request->url() === 'https://mapping.example.test/jobs/'.$job->job_id);
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+        $this->assertSame($status, $job->fresh()->status);
+        $this->assertSame(2, $job->results()->count());
+        $this->assertSame($secondResult['error'], $job->results()->where('plo_id', 2)->sole()->error);
+        Http::assertSentCount(2);
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
     }
 
-    #[TestWith(['importing'])]
     #[TestWith(['completed'])]
     #[TestWith(['failed'])]
     #[TestWith(['deleted'])]
@@ -166,7 +206,7 @@ class ProcessMappingJobTest extends TestCase
             'job_id' => $job->job_id, 'status' => 'importing',
             'processed_pairs' => 2, 'mapped_pairs' => 1, 'errored_pairs' => 0,
         ]);
-        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        $this->assertSame(1, DB::table('jobs')->where('queue', 'mapping')->count());
         $url = 'https://mapping.example.test/jobs/'.$job->job_id;
         // Both creation attempts must use the original inputs, and recovery must not run another batch.
         Http::assertSentInOrder([
@@ -256,8 +296,75 @@ class ProcessMappingJobTest extends TestCase
 
         $this->assertSame('importing', $job->fresh()->status);
         $this->assertSame(2, $job->fresh()->processed_pairs);
-        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        $this->assertSame(1, DB::table('jobs')->where('queue', 'mapping')->count());
         Http::assertSentCount(3);
+    }
+
+    public function test_an_import_retry_resumes_the_failed_page_and_keeps_saved_results(): void
+    {
+        $job = $this->createMappingJob('importing');
+        $job->update(['processed_pairs' => 2, 'mapped_pairs' => 1]);
+        $progress = $this->jobSummary($job, 'completed', processed: 2, mapped: 1);
+        $noMatch = $this->pairResult(['plo_id' => 2, 'mapping_scales' => [], 'explanation' => 'No match.']);
+        Http::fakeSequence()->push($progress + ['results' => [$this->pairResult()], 'next_cursor' => 'next-page'])
+            ->pushStatus(503)->push($progress + ['results' => [$noMatch], 'next_cursor' => null]);
+
+        // Saving a new page resets exhausted retry counters. Re-reading old rows wouldn't reset them.
+        $worker = new ProcessMappingJob($job->job_id);
+        $worker->failureCount = 2;
+        $worker->lockWaitCount = 6;
+        dispatch($worker);
+        $this->runWorker();
+        $savedId = $job->results()->sole()->id;
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+        $this->assertSame('importing', $job->fresh()->status);
+        $this->assertSame($savedId, $job->results()->sole()->id);
+        $this->advanceToNextAttempt(5);
+        $this->runWorker();
+
+        $this->assertSame('completed', $job->fresh()->status);
+        $this->assertSame(2, $job->results()->count());
+        Http::assertSentInOrder([
+            fn ($request) => !isset($request['cursor']),
+            fn ($request) => $request['cursor'] === 'next-page',
+            fn ($request) => $request['cursor'] === 'next-page',
+        ]);
+        Http::assertSentCount(3);
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+    }
+
+    public function test_incomplete_final_imports_stop_after_bounded_retries(): void
+    {
+        $job = $this->createMappingJob('importing');
+        $job->update(['processed_pairs' => 2, 'mapped_pairs' => 1]);
+        // AWS reports two finished pairs, but keeps returning only one. Don't claim the import is complete.
+        $page = $this->jobSummary($job, 'completed', processed: 2, mapped: 1)
+            + ['results' => [$this->pairResult()], 'next_cursor' => null];
+        Http::fakeSequence()->push($page)->push($page)->push($page);
+        ProcessMappingJob::dispatch($job->job_id);
+        foreach ([5, 10] as $delay) {
+            $this->runWorker();
+            $this->assertSame('importing', $job->fresh()->status);
+            $this->advanceToNextAttempt($delay);
+        }
+        $this->runWorker();
+
+        $this->assertSame('failed', $job->fresh()->status);
+        $this->assertSame(1, $job->results()->count());
+        $this->assertSame(2, $job->fresh()->processed_pairs);
+        // Each retry starts the final read over; it must never submit another processing request.
+        Http::assertSentCount(3);
+        Http::assertNotSent(fn ($request) => $request->method() !== 'GET' || isset($request['cursor']));
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+    }
+
+    private function pairResult(array $changes = []): array
+    {
+        return array_replace([
+            'clo_id' => 1, 'plo_id' => 1, 'processed' => true, 'mapping_scales' => [1],
+            'explanation' => 'Both outcomes evaluate evidence.', 'error' => null,
+        ], $changes);
     }
 
     private function createMappingJob(string $status = 'pending'): MappingJob
