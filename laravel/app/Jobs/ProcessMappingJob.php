@@ -6,11 +6,13 @@ use App\Exceptions\MappingApiException;
 use App\Models\MappingJob;
 use App\Services\MappingApiClient;
 use App\Services\MappingJobResultImporter;
+use App\Services\MappingJobSuggestionApplier;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Throwable;
 
 class ProcessMappingJob implements ShouldQueue
@@ -44,19 +46,23 @@ class ProcessMappingJob implements ShouldQueue
         $this->onQueue('mapping');
     }
 
-    /** Run one batch or import one results page, then queue the next step if needed. */
-    public function handle(MappingApiClient $client, MappingJobResultImporter $importer): void
+    /** Run one batch or import one results page, applying suggestions once the final import is complete. */
+    public function handle(
+        MappingApiClient $client,
+        MappingJobResultImporter $importer,
+        MappingJobSuggestionApplier $suggestionApplier,
+    ): void
     {
         // Workers must share the cache store for this lock. The API also has its own batch lock.
         // If another worker owns this job, let that worker save progress and queue the next batch.
-        $nextDelay = Cache::lock('mapping-job:'.$this->jobId, 90)->get(function () use ($client, $importer) {
+        $nextDelay = Cache::lock('mapping-job:'.$this->jobId, 90)->get(function () use ($client, $importer, $suggestionApplier) {
             try {
                 $job = MappingJob::find($this->jobId);
                 if (!$job || !in_array($job->status, MappingJob::ACTIVE_STATUSES, true)) {
                     return null;
                 }
                 if ($job->status === 'importing' || $this->importResults) {
-                    return $this->importResultsPage($job, $importer) ? 1 : null;
+                    return $this->importResultsPage($job, $importer, $suggestionApplier) ? 1 : null;
                 }
 
                 $this->processBatch($job, $client);
@@ -109,7 +115,11 @@ class ProcessMappingJob implements ShouldQueue
     }
 
     /** Import one page per execution so a large job cannot spend the worker's whole timeout on pagination. */
-    private function importResultsPage(MappingJob $job, MappingJobResultImporter $importer): bool
+    private function importResultsPage(
+        MappingJob $job,
+        MappingJobResultImporter $importer,
+        MappingJobSuggestionApplier $suggestionApplier,
+    ): bool
     {
         $page = $importer->importPage($job, $this->resultsCursor, $this->seenResultsCursors);
         if ($page['imported_count'] > 0) {
@@ -143,7 +153,13 @@ class ProcessMappingJob implements ShouldQueue
             || $job->results()->where('processed', false)->count() !== $job->errored_pairs) {
             throw new MappingApiException('Mapping results do not match the finished job counts.', 'retry');
         }
-        $job->update(['status' => $job->errored_pairs > 0 ? 'failed' : 'completed']);
+        // Save suggestions and final status together. If applying fails (including changed inputs),
+        // roll back this step and let failed() stop the job. Already imported results stay saved.
+        DB::transaction(function () use ($job, $suggestionApplier) {
+            $suggestionApplier->apply($job);
+            // Pair errors still allow successful pairs to be applied, but the job remains failed.
+            $job->update(['status' => $job->errored_pairs > 0 ? 'failed' : 'completed']);
+        });
 
         return false;
     }
@@ -189,7 +205,7 @@ class ProcessMappingJob implements ShouldQueue
         }
 
         // API status "failed" means processing finished with pair errors. Import those too.
-        // Keep the local job active until those outcomes have been imported too.
+        // Keep the local job active until those outcomes have been imported and suggestions applied.
         $madeProgress = $finishedPairs > $job->processed_pairs + $job->errored_pairs;
         $job->update([
             'status' => $finished ? 'importing' : 'in_progress',
@@ -206,7 +222,7 @@ class ProcessMappingJob implements ShouldQueue
         }
     }
 
-    /** Keep saved progress and results when processing or importing fails or times out. */
+    /** Keep saved progress and results when processing, importing or applying fails or times out. */
     public function failed(?Throwable $exception): void
     {
         MappingJob::where('job_id', $this->jobId)

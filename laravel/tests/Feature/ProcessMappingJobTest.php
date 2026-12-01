@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Jobs\ProcessMappingJob;
 use App\Models\Course;
 use App\Models\MappingJob;
+use App\Models\MappingScale;
 use App\Models\Program;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Queue\WorkerOptions;
@@ -18,6 +19,10 @@ use Tests\TestCase;
 class ProcessMappingJobTest extends TestCase
 {
     use DatabaseTransactions;
+
+    private int $cloId;
+    private array $ploIds;
+    private int $levelId;
 
     protected function setUp(): void
     {
@@ -53,7 +58,7 @@ class ProcessMappingJobTest extends TestCase
     {
         $job = $this->createMappingJob();
         $mapped = $this->pairResult();
-        $noMatch = $this->pairResult(['plo_id' => 2, 'mapping_scales' => [], 'explanation' => 'No match.']);
+        $noMatch = $this->pairResult(['plo_id' => $this->ploIds[1], 'mapping_scales' => [], 'explanation' => 'No match.']);
         Http::fakeSequence()
             ->push($this->jobSummary($job, 'pending'))
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
@@ -97,8 +102,8 @@ class ProcessMappingJobTest extends TestCase
         $this->runWorker();
         $this->assertSame('completed', $job->fresh()->status);
         $this->assertSame(2, $job->results()->count());
-        $this->assertSame($savedId, $job->results()->where('plo_id', 1)->sole()->id);
-        $this->assertSame([], $job->results()->where('plo_id', 2)->sole()->mapping_scales);
+        $this->assertSame($savedId, $job->results()->where('plo_id', $this->ploIds[0])->sole()->id);
+        $this->assertSame([], $job->results()->where('plo_id', $this->ploIds[1])->sole()->mapping_scales);
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
         $url = 'https://mapping.example.test/jobs/'.$job->job_id;
         Http::assertSentInOrder([
@@ -122,7 +127,7 @@ class ProcessMappingJobTest extends TestCase
         // A finished API job with pair errors still has outcomes we need to import.
         $progress = $this->jobSummary($job, $status, processed: $processed, mapped: 1, errors: $errors);
         $secondResult = $this->pairResult([
-            'plo_id' => 2, 'processed' => $errors === 0, 'mapping_scales' => [],
+            'plo_id' => $this->ploIds[1], 'processed' => $errors === 0, 'mapping_scales' => [],
             'explanation' => $errors === 0 ? 'No match.' : null,
             'error' => $errors === 0 ? null : 'Invalid model response.',
         ]);
@@ -143,7 +148,7 @@ class ProcessMappingJobTest extends TestCase
         $this->runWorker();
         $this->assertSame($status, $job->fresh()->status);
         $this->assertSame(2, $job->results()->count());
-        $this->assertSame($secondResult['error'], $job->results()->where('plo_id', 2)->sole()->error);
+        $this->assertSame($secondResult['error'], $job->results()->where('plo_id', $this->ploIds[1])->sole()->error);
         Http::assertSentCount(2);
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
     }
@@ -305,7 +310,7 @@ class ProcessMappingJobTest extends TestCase
         $job = $this->createMappingJob('importing');
         $job->update(['processed_pairs' => 2, 'mapped_pairs' => 1]);
         $progress = $this->jobSummary($job, 'completed', processed: 2, mapped: 1);
-        $noMatch = $this->pairResult(['plo_id' => 2, 'mapping_scales' => [], 'explanation' => 'No match.']);
+        $noMatch = $this->pairResult(['plo_id' => $this->ploIds[1], 'mapping_scales' => [], 'explanation' => 'No match.']);
         Http::fakeSequence()->push($progress + ['results' => [$this->pairResult()], 'next_cursor' => 'next-page'])
             ->pushStatus(503)->push($progress + ['results' => [$noMatch], 'next_cursor' => null]);
 
@@ -362,7 +367,7 @@ class ProcessMappingJobTest extends TestCase
     private function pairResult(array $changes = []): array
     {
         return array_replace([
-            'clo_id' => 1, 'plo_id' => 1, 'processed' => true, 'mapping_scales' => [1],
+            'clo_id' => $this->cloId, 'plo_id' => $this->ploIds[0], 'processed' => true, 'mapping_scales' => [$this->levelId],
             'explanation' => 'Both outcomes evaluate evidence.', 'error' => null,
         ], $changes);
     }
@@ -371,6 +376,19 @@ class ProcessMappingJobTest extends TestCase
     {
         $course = Course::factory()->create();
         $program = Program::create(['program' => 'Mapping worker test', 'level' => 'Undergraduate', 'status' => 0]);
+        // Applying suggestions needs real outcomes and levels belonging to this course and program.
+        $program->courses()->attach($course->course_id);
+        $clo = $course->learningOutcomes()->create(['l_outcome' => 'Evaluate evidence.']);
+        $plos = $program->programLearningOutcomes()->createMany([
+            ['pl_outcome' => 'Evaluate research.'], ['pl_outcome' => 'Communicate evidence.'],
+        ]);
+        $level = MappingScale::create([
+            'title' => 'Use', 'abbreviation' => 'USE', 'description' => 'Apply knowledge.', 'colour' => '#000000',
+        ]);
+        $program->mappingScaleLevels()->attach($level->map_scale_id, ['position' => 1]);
+        $this->cloId = $clo->l_outcome_id;
+        $this->ploIds = $plos->pluck('pl_outcome_id')->all();
+        $this->levelId = $level->map_scale_id;
         $jobId = (string) Str::uuid();
 
         return MappingJob::create([
@@ -378,14 +396,9 @@ class ProcessMappingJobTest extends TestCase
             'status' => $status, 'total_clos' => 1, 'total_plos' => 2, 'total_pairs' => 2,
             'input_snapshot' => [
                 'job_id' => $jobId, 'course_id' => $course->course_id, 'program_id' => $program->program_id,
-                'course_learning_outcomes' => [['l_outcome_id' => 1, 'l_outcome' => 'Evaluate evidence.']],
-                'program_learning_outcomes' => [
-                    ['pl_outcome_id' => 1, 'pl_outcome' => 'Evaluate research.'],
-                    ['pl_outcome_id' => 2, 'pl_outcome' => 'Communicate evidence.'],
-                ],
-                'mapping_scales' => [[
-                    'map_scale_id' => 1, 'title' => 'Use', 'abbreviation' => 'USE', 'description' => 'Apply knowledge.',
-                ]],
+                'course_learning_outcomes' => [$clo->only(['l_outcome_id', 'l_outcome'])],
+                'program_learning_outcomes' => $plos->map(fn ($plo) => $plo->only(['pl_outcome_id', 'pl_outcome']))->all(),
+                'mapping_scales' => [$level->only(['map_scale_id', 'title', 'abbreviation', 'description'])],
             ],
         ])->refresh();
     }
