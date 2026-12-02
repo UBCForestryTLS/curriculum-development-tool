@@ -18,7 +18,7 @@ class MappingJob extends Model
     public $incrementing = false;
 
     protected $fillable = [
-        'job_id', 'course_id', 'program_id', 'requested_by', 'status', 'input_snapshot',
+        'job_id', 'retry_of_job_id', 'course_id', 'program_id', 'requested_by', 'status', 'input_snapshot',
         'total_clos', 'total_plos', 'total_pairs', 'processed_pairs', 'mapped_pairs', 'errored_pairs',
     ];
 
