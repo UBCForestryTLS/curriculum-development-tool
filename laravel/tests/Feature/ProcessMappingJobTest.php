@@ -7,6 +7,8 @@ use App\Models\Course;
 use App\Models\MappingJob;
 use App\Models\MappingScale;
 use App\Models\Program;
+use App\Models\User;
+use App\Services\MappingJobCreator;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Queue\WorkerOptions;
 use Illuminate\Support\Facades\Cache;
@@ -424,6 +426,76 @@ class ProcessMappingJobTest extends TestCase
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_failed_pair_retries_recover_a_lost_response_and_preserve_original_work(bool $failsAgain): void
+    {
+        $source = $this->createMappingJob('failed');
+        $error = $this->pairResult([
+            'plo_id' => $this->ploIds[1], 'processed' => false, 'mapping_scales' => [],
+            'explanation' => null, 'error' => 'Invalid model response.',
+        ]);
+        $source->results()->createMany([$this->pairResult(), $error]);
+        $source->update(['processed_pairs' => 1, 'mapped_pairs' => 1, 'errored_pairs' => 1]);
+        $original = $source->getAttributes();
+        $originalResults = $source->results()->orderBy('id')->get()->toArray();
+        $suggestion = ['l_outcome_id' => $this->cloId, 'pl_outcome_id' => $this->ploIds[0], 'map_scale_id' => $this->levelId];
+        $manual = [...$suggestion, 'pl_outcome_id' => $this->ploIds[1]];
+        DB::table('outcome_map_ai_suggestions')->insert($suggestion);
+        DB::table('outcome_maps')->insert($manual);
+        $user = User::factory()->create();
+        $user->courses()->attach($source->course_id, ['permission' => 1]);
+        $retry = app(MappingJobCreator::class)->createRetryOrGetActive($source, $user);
+        $finished = $this->jobSummary($retry, $failsAgain ? 'failed' : 'completed',
+            processed: $failsAgain ? 0 : 1, mapped: $failsAgain ? 0 : 1, errors: $failsAgain ? 1 : 0);
+        $result = $failsAgain ? $error : $this->pairResult(['plo_id' => $this->ploIds[1]]);
+
+        // Losing the creation response must reuse this retry ID, not create another job or run all pairs.
+        Http::fakeSequence()->pushFailedConnection()->push($this->jobSummary($retry, 'pending'))
+            ->push($finished)->push($finished + ['results' => [$result], 'next_cursor' => null]);
+        ProcessMappingJob::dispatch($retry->job_id);
+        $this->runWorker();
+        $this->assertSame('pending', $retry->fresh()->status);
+        $this->advanceToNextAttempt(5);
+        $this->runWorker();
+        $this->assertSame('importing', $retry->fresh()->status);
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+
+        $this->assertSame($finished['status'], $retry->fresh()->status);
+        $this->assertSame($result, $retry->results()->sole()->only(array_keys($result)));
+        $this->assertDatabaseHas('outcome_map_ai_suggestions', $suggestion);
+        $this->assertSame($failsAgain ? 0 : 1, DB::table('outcome_map_ai_suggestions')->where($manual)->count());
+        $this->assertSame($manual, (array) DB::table('outcome_maps')->sole(array_keys($manual)));
+        $this->assertSame($original, $source->fresh()->getAttributes());
+        $this->assertSame($originalResults, $source->results()->orderBy('id')->get()->toArray());
+        $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
+        $createRetryRequest = fn ($request) => $request->method() === 'POST'
+            && $request->url() === 'https://mapping.example.test/jobs/'.$source->job_id.'/retry'
+            && $request->data() === ['job_id' => $retry->job_id];
+        Http::assertSentInOrder([
+            $createRetryRequest, $createRetryRequest,
+            fn ($request) => $request->method() === 'POST' && $request->url() === 'https://mapping.example.test/jobs/'.$retry->job_id.'/run',
+            fn ($request) => $request->method() === 'GET' && $request->url() === 'https://mapping.example.test/jobs/'.$retry->job_id.'/results?limit=50',
+        ]);
+        Http::assertSentCount(4);
+    }
+
+    public function test_progress_from_the_wrong_retry_source_stops_before_running_a_batch(): void
+    {
+        $job = $this->createMappingJob();
+        $progress = $this->jobSummary($job, 'pending');
+        $progress['retry_of_job_id'] = (string) Str::uuid();
+        Http::fakeSequence()->push($progress)->push($this->jobSummary($job, 'completed', processed: 2, mapped: 2));
+
+        ProcessMappingJob::dispatch($job->job_id);
+        $this->runWorker();
+
+        $this->assertSame('failed', $job->fresh()->status);
+        $this->assertSame(0, $job->fresh()->processed_pairs);
+        Http::assertSentCount(1);
+    }
+
     private function pairResult(array $changes = []): array
     {
         return array_replace([
@@ -467,7 +539,8 @@ class ProcessMappingJobTest extends TestCase
     {
         return [
             'job_id' => $job->job_id, 'course_id' => $job->course_id, 'program_id' => $job->program_id,
-            'status' => $status, 'total_pairs' => 2, 'pairs_ready' => true,
+            'retry_of_job_id' => $job->retry_of_job_id,
+            'status' => $status, 'total_pairs' => $job->total_pairs, 'pairs_ready' => true,
             'processed_pairs' => $processed, 'mapped_pairs' => $mapped, 'errored_pairs' => $errors,
         ];
     }

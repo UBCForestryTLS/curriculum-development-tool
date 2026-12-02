@@ -11,6 +11,7 @@ use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
 class MappingJobResultImporterTest extends TestCase
@@ -116,6 +117,7 @@ class MappingJobResultImporterTest extends TestCase
     {
         return [
             'wrong job' => ['job_id', 'another-job'],
+            'wrong retry source' => ['retry_of_job_id', 'another-job'],
             'wrong course' => ['course_id', 0],
             'wrong program' => ['program_id', 0],
             'wrong total' => ['total_pairs', 99],
@@ -169,6 +171,35 @@ class MappingJobResultImporterTest extends TestCase
             $this->assertSame(1, $this->job->results()->count());
         }
         Http::assertSentCount(3);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_retry_import_rejects_unrequested_pairs_even_when_both_outcome_ids_are_allowed(bool $isError): void
+    {
+        $source = $this->job->replicate();
+        $source->job_id = (string) Str::uuid();
+        $source->save();
+        $inputs = $this->job->input_snapshot;
+        $inputs['course_learning_outcomes'][] = ['l_outcome_id' => 12];
+        $inputs['pairs'] = [['clo_id' => 11, 'plo_id' => 21], ['clo_id' => 12, 'plo_id' => 22]];
+        $this->job->update(['retry_of_job_id' => $source->job_id, 'input_snapshot' => $inputs, 'total_clos' => 2, 'total_pairs' => 2]);
+        // 12/21 uses valid IDs but isn't one of the two failed pairs. Reject successes and errors alike.
+        $extraPair = $this->pairResult([
+            'clo_id' => 12, 'processed' => !$isError, 'mapping_scales' => $isError ? [] : [31],
+            'explanation' => $isError ? null : 'Both apply knowledge.', 'error' => $isError ? 'Invalid response.' : null,
+        ]);
+        $page = $this->page([$this->pairResult(), $extraPair]);
+        $page['retry_of_job_id'] = $source->job_id;
+        Http::fakeSequence()->push($page);
+
+        try {
+            $this->importer->importAvailableResults($this->job);
+            $this->fail('Expected the extra pair to be rejected.');
+        } catch (MappingApiException $exception) {
+            $this->assertSame('Mapping API returned a pair outside this retry.', $exception->getMessage());
+        }
+        $this->assertSame(0, $this->job->results()->count());
     }
 
     private function pairResult(array $changes = []): array

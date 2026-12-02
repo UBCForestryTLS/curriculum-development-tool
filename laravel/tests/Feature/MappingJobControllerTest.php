@@ -4,6 +4,7 @@ namespace Tests\Feature;
 
 use App\Jobs\ProcessMappingJob;
 use App\Models\Course;
+use App\Models\MappingJob;
 use App\Models\MappingScale;
 use App\Models\Program;
 use App\Models\Role;
@@ -87,6 +88,7 @@ class MappingJobControllerTest extends TestCase
         $this->user->courses()->attach($this->course->course_id, ['permission' => 3]);
 
         $this->actingAs($this->user)->postJson($this->url)->assertForbidden();
+        $this->postJson($this->url.'/'.$job->job_id.'/retry')->assertForbidden();
         // Return saved counts and status, without exposing the input snapshot or requester.
         $this->getJson($this->url.'/'.$job->job_id)->assertOk()->assertExactJson([
             'job_id' => $job->job_id, 'course_id' => $this->course->course_id,
@@ -101,7 +103,7 @@ class MappingJobControllerTest extends TestCase
     #[TestWith(['guest', 401])]
     #[TestWith(['unverified', 403])]
     #[TestWith(['no course access', 403])]
-    public function test_both_routes_require_verified_course_access(string $access, int $status): void
+    public function test_all_routes_require_verified_course_access(string $access, int $status): void
     {
         $job = app(MappingJobCreator::class)->createOrGetActive($this->course, $this->program, $this->user);
         if ($access === 'unverified') {
@@ -114,12 +116,13 @@ class MappingJobControllerTest extends TestCase
 
         $this->postJson($this->url)->assertStatus($status);
         $this->getJson($this->url.'/'.$job->job_id)->assertStatus($status);
+        $this->postJson($this->url.'/'.$job->job_id.'/retry')->assertStatus($status);
         $this->assertDatabaseCount('jobs', 0);
     }
 
     #[TestWith(['course'])]
     #[TestWith(['program'])]
-    public function test_progress_rejects_a_job_from_another_course_or_program(string $differentScope): void
+    public function test_progress_and_retry_reject_a_job_from_another_course_or_program(string $differentScope): void
     {
         $job = app(MappingJobCreator::class)->createOrGetActive($this->course, $this->program, $this->user);
         $course = $this->course;
@@ -136,9 +139,12 @@ class MappingJobControllerTest extends TestCase
         $this->actingAs($this->user)->getJson(route('mapping-jobs.show', [
             'course' => $course->course_id, 'program' => $program->program_id, 'jobId' => $job->job_id,
         ]))->assertNotFound();
+        $this->postJson(route('mapping-jobs.retry', [
+            'course' => $course->course_id, 'program' => $program->program_id, 'jobId' => $job->job_id,
+        ]))->assertNotFound();
     }
 
-    public function test_both_routes_require_the_course_program_link(): void
+    public function test_all_routes_require_the_course_program_link(): void
     {
         $job = app(MappingJobCreator::class)->createOrGetActive($this->course, $this->program, $this->user);
         $this->program->courses()->detach($this->course->course_id);
@@ -146,6 +152,7 @@ class MappingJobControllerTest extends TestCase
 
         $this->actingAs($this->user)->postJson($this->url)->assertNotFound();
         $this->getJson($this->url.'/'.$job->job_id)->assertNotFound();
+        $this->postJson($this->url.'/'.$job->job_id.'/retry')->assertNotFound();
         $this->assertDatabaseCount('jobs', 0);
     }
 
@@ -160,22 +167,116 @@ class MappingJobControllerTest extends TestCase
         $this->assertDatabaseCount('jobs', 0);
     }
 
-    public function test_a_queue_failure_rolls_back_the_job_and_queue_entry(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function test_a_queue_failure_rolls_back_the_job_and_queue_entry(bool $isRetry): void
     {
         $this->withoutExceptionHandling();
         $this->user->courses()->attach($this->course->course_id, ['permission' => 1]);
+        $url = $this->url;
+        if ($isRetry) {
+            $source = $this->createFinishedJob();
+            $url .= '/'.$source->job_id.'/retry';
+        }
         // Fail after the queue row is inserted, so we check that both database writes roll back.
         Event::listen(JobQueued::class, function () {
             throw new RuntimeException('Simulated queue failure.');
         });
 
         try {
-            $this->actingAs($this->user)->postJson($this->url);
+            $this->actingAs($this->user)->postJson($url);
             $this->fail('Expected queueing to fail.');
         } catch (RuntimeException $exception) {
             $this->assertSame('Simulated queue failure.', $exception->getMessage());
         }
-        $this->assertDatabaseCount('mapping_jobs', 0);
+        $this->assertDatabaseCount('mapping_jobs', $isRetry ? 1 : 0);
         $this->assertDatabaseCount('jobs', 0);
+    }
+
+    #[TestWith(['editor'])]
+    #[TestWith(['administrator'])]
+    public function test_retry_keeps_exact_failed_pairs_and_queues_only_once(string $access): void
+    {
+        if ($access === 'editor') {
+            $this->user->courses()->attach($this->course->course_id, ['permission' => 2]);
+        } else {
+            $role = Role::where('role', $access)->firstOrFail();
+            $this->user->roles()->attach($role->id);
+            $this->user->coursesWithElevatedRoleAccess()->attach($this->course->course_id, ['role_id' => $role->id]);
+        }
+        $source = $this->createFinishedJob();
+        $original = $source->getAttributes();
+        $originalResults = $source->results()->orderBy('id')->get()->toArray();
+        $inputs = $source->input_snapshot;
+        // Retrying must use the saved inputs, even if the course has since been edited.
+        $this->course->learningOutcomes()->update(['l_outcome' => 'Edited after the original job.']);
+        $url = $this->url.'/'.$source->job_id.'/retry';
+
+        $response = $this->actingAs($this->user)->postJson($url)->assertStatus(202)
+            ->assertJsonPath('status', 'pending')->assertJsonPath('total_pairs', 2);
+        $retry = MappingJob::findOrFail($response->json('job_id'));
+        // These two failures use different CLOs and PLOs. We must not retry all four combinations.
+        $inputs['job_id'] = $retry->job_id;
+        $inputs['program_learning_outcomes'] = array_slice($inputs['program_learning_outcomes'], 0, 2);
+        $inputs['pairs'] = [
+            ['clo_id' => $inputs['course_learning_outcomes'][0]['l_outcome_id'], 'plo_id' => $inputs['program_learning_outcomes'][0]['pl_outcome_id']],
+            ['clo_id' => $inputs['course_learning_outcomes'][1]['l_outcome_id'], 'plo_id' => $inputs['program_learning_outcomes'][1]['pl_outcome_id']],
+        ];
+        $this->assertSame($inputs, $retry->input_snapshot);
+        $this->assertSame($source->job_id, $retry->retry_of_job_id);
+        $this->postJson($url)->assertStatus(202)->assertJsonPath('job_id', $retry->job_id);
+        $this->assertDatabaseCount('mapping_jobs', 2);
+        $payload = json_decode(DB::table('jobs')->where('queue', 'mapping')->sole()->payload, true);
+        $this->assertSame($retry->job_id, unserialize($payload['data']['command'])->jobId);
+        $this->assertSame($original, $source->fresh()->getAttributes());
+        $this->assertSame($originalResults, $source->results()->orderBy('id')->get()->toArray());
+        Http::assertNothingSent();
+    }
+
+    #[TestWith(['unfinished'])]
+    #[TestWith(['missing results'])]
+    #[TestWith(['no failed pairs'])]
+    #[TestWith(['another active job'])]
+    public function test_retry_rejects_ineligible_jobs_without_queueing(string $case): void
+    {
+        $this->user->courses()->attach($this->course->course_id, ['permission' => 1]);
+        $source = $this->createFinishedJob();
+        match ($case) {
+            'unfinished' => $source->update(['status' => 'in_progress']),
+            'missing results' => $source->results()->firstOrFail()->delete(),
+            'no failed pairs' => [
+                $source->results()->update(['processed' => true, 'error' => null, 'explanation' => 'Checked.']),
+                $source->update(['status' => 'completed', 'processed_pairs' => 6, 'errored_pairs' => 0]),
+            ],
+            'another active job' => app(MappingJobCreator::class)->createOrGetActive($this->course, $this->program, $this->user),
+        };
+        $jobCount = MappingJob::count();
+
+        $this->actingAs($this->user)->postJson($this->url.'/'.$source->job_id.'/retry')
+            ->assertUnprocessable()->assertJsonValidationErrors('job');
+        $this->assertDatabaseCount('mapping_jobs', $jobCount);
+        $this->assertDatabaseCount('jobs', 0);
+        Http::assertNothingSent();
+    }
+
+    private function createFinishedJob(): MappingJob
+    {
+        $this->course->learningOutcomes()->create(['l_outcome' => 'Evaluate restoration plans.']);
+        $job = app(MappingJobCreator::class)->createOrGetActive($this->course, $this->program, $this->user);
+        $inputs = $job->input_snapshot;
+        foreach ($inputs['course_learning_outcomes'] as $cloIndex => $clo) {
+            foreach ($inputs['program_learning_outcomes'] as $ploIndex => $plo) {
+                $failed = $cloIndex === $ploIndex;
+                $job->results()->create([
+                    'clo_id' => $clo['l_outcome_id'], 'plo_id' => $plo['pl_outcome_id'], 'processed' => !$failed,
+                    'mapping_scales' => $failed ? [] : [$inputs['mapping_scales'][0]['map_scale_id']],
+                    'explanation' => $failed ? null : 'Both outcomes apply principles.',
+                    'error' => $failed ? 'Invalid model response.' : null,
+                ]);
+            }
+        }
+        $job->update(['status' => 'failed', 'processed_pairs' => 4, 'mapped_pairs' => 4, 'errored_pairs' => 2]);
+
+        return $job;
     }
 }

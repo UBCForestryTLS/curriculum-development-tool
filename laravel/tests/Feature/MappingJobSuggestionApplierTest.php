@@ -14,6 +14,7 @@ use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Foundation\Testing\DatabaseTransactions;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
@@ -120,18 +121,30 @@ class MappingJobSuggestionApplierTest extends TestCase
         }
     }
 
-    public function test_an_invalid_later_pair_rolls_back_earlier_suggestion_changes(): void
+    #[TestWith([false, 'Mapping result contains an unknown mapping level.'])]
+    #[TestWith([true, 'Mapping result does not belong to this retry.'])]
+    public function test_an_invalid_later_pair_rolls_back_earlier_suggestion_changes(bool $isRetry, string $message): void
     {
-        // N/A exists, but wasn't a level offered to the model. Keep counts valid so this reaches pair validation.
-        $this->job->results()->where('plo_id', $this->ploIds[1])->firstOrFail()->update(['mapping_scales' => [0]]);
-        $this->job->update(['mapped_pairs' => 2]);
+        if ($isRetry) {
+            $source = $this->job->replicate();
+            $source->job_id = (string) Str::uuid();
+            $source->save();
+            $inputs = $this->job->input_snapshot;
+            // The second result has valid IDs, but must not replace suggestions outside this retry.
+            $inputs['pairs'] = [['clo_id' => $this->cloId, 'plo_id' => $this->ploIds[0]]];
+            $this->job->update(['retry_of_job_id' => $source->job_id, 'input_snapshot' => $inputs]);
+        } else {
+            // N/A exists, but wasn't a level offered to the model. Keep counts valid to reach pair validation.
+            $this->job->results()->where('plo_id', $this->ploIds[1])->firstOrFail()->update(['mapping_scales' => [0]]);
+            $this->job->update(['mapped_pairs' => 2]);
+        }
         $before = DB::table('outcome_map_ai_suggestions')->orderBy('pl_outcome_id')->get()->toArray();
 
         try {
             app(MappingJobSuggestionApplier::class)->apply($this->job);
             $this->fail('Expected the unrequested level to be rejected.');
         } catch (DomainException $exception) {
-            $this->assertSame('Mapping result contains an unknown mapping level.', $exception->getMessage());
+            $this->assertSame($message, $exception->getMessage());
             $this->assertEquals($before, DB::table('outcome_map_ai_suggestions')->orderBy('pl_outcome_id')->get()->toArray());
         }
     }
