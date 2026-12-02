@@ -51,6 +51,12 @@ class MappingJobSuggestionApplier
                     || !is_array($result->mapping_scales) || !array_is_list($result->mapping_scales)) {
                     throw new DomainException('Mapping result does not match the saved inputs.');
                 }
+                // Only the exact failed pairs may replace suggestions during a retry.
+                if ($job->retry_of_job_id !== null && !in_array(
+                    ['clo_id' => $result->clo_id, 'plo_id' => $result->plo_id], $inputs['pairs'] ?? [], true,
+                )) {
+                    throw new DomainException('Mapping result does not belong to this retry.');
+                }
                 foreach ($result->mapping_scales as $levelId) {
                     if (!in_array($levelId, $levelIds, true)) {
                         throw new DomainException('Mapping result contains an unknown mapping level.');

@@ -93,7 +93,13 @@ class ProcessMappingJob implements ShouldQueue
     {
         if ($job->status === 'pending') {
             // Reuse the saved UUID and inputs if creation succeeded but its response was lost.
-            $progress = $client->createJob($job->input_snapshot);
+            if ($job->retry_of_job_id !== null) {
+                // The retry endpoint selects the original failed pairs. Normal creation would
+                // rebuild every CLO/PLO combination, including pairs that already succeeded.
+                $progress = $client->createRetryJob($job->retry_of_job_id, $job->job_id);
+            } else {
+                $progress = $client->createJob($job->input_snapshot);
+            }
         } else {
             // Read saved progress first; AWS may already have finished a previous request.
             $progress = $client->getJob($job->job_id);
@@ -194,6 +200,7 @@ class ProcessMappingJob implements ShouldQueue
         $finished = in_array($progress['status'], ['completed', 'failed'], true);
         $finishedPairs = $progress['processed_pairs'] + $progress['errored_pairs'];
         if ($progress['job_id'] !== $job->job_id
+            || ($progress['retry_of_job_id'] ?? null) !== $job->retry_of_job_id
             || ($progress['course_id'] ?? null) !== (int) $job->course_id
             || ($progress['program_id'] ?? null) !== (int) $job->program_id
             || ($progress['total_pairs'] ?? null) !== $job->total_pairs

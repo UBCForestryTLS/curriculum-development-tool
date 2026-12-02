@@ -47,7 +47,10 @@ class MappingJobResultImporter
         // Validate the whole page before writing any of it. Check against the saved inputs,
         // since the course's outcomes or mapping levels may have been edited while AWS was working.
         $inputs = $job->input_snapshot;
-        $results = array_map(fn ($result) => $this->validateResult($result, $inputs), $page['results']);
+        $results = array_map(
+            fn ($result) => $this->validateResult($result, $inputs, $job->retry_of_job_id !== null),
+            $page['results'],
+        );
         $importedCount = DB::transaction(function () use ($job, $results) {
             $savedCount = 0;
             foreach ($results as $result) {
@@ -71,6 +74,7 @@ class MappingJobResultImporter
     private function validatePage(MappingJob $job, array $page): void
     {
         if (($page['job_id'] ?? null) !== $job->job_id
+            || ($page['retry_of_job_id'] ?? null) !== $job->retry_of_job_id
             || ($page['course_id'] ?? null) !== (int) $job->course_id
             || ($page['program_id'] ?? null) !== (int) $job->program_id
             || ($page['total_pairs'] ?? null) !== $job->total_pairs
@@ -88,7 +92,7 @@ class MappingJobResultImporter
     }
 
     /** Accept only saved successes or errors for outcomes and levels included in the original request. */
-    private function validateResult(mixed $result, array $inputs): array
+    private function validateResult(mixed $result, array $inputs, bool $isRetry): array
     {
         if (!is_array($result)
             || !in_array($result['clo_id'] ?? null, array_column($inputs['course_learning_outcomes'], 'l_outcome_id'), true)
@@ -97,6 +101,13 @@ class MappingJobResultImporter
             || !is_array($result['mapping_scales'] ?? null) || !array_is_list($result['mapping_scales'])
             || !array_key_exists('explanation', $result) || !array_key_exists('error', $result)) {
             throw new MappingApiException('Mapping API returned an invalid pair result.');
+        }
+
+        // A CLO and PLO can both belong to a retry without their combination being a failed pair.
+        if ($isRetry && !in_array(
+            ['clo_id' => $result['clo_id'], 'plo_id' => $result['plo_id']], $inputs['pairs'] ?? [], true,
+        )) {
+            throw new MappingApiException('Mapping API returned a pair outside this retry.');
         }
 
         $allowedLevelIds = array_column($inputs['mapping_scales'], 'map_scale_id');

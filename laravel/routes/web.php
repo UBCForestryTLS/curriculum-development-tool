@@ -310,6 +310,8 @@ Route::post('/courseWizard/{course}/{program}/mapping-jobs', [MappingJobControll
     ->whereNumber(['course', 'program'])->name('mapping-jobs.store');
 Route::get('/courseWizard/{course}/{program}/mapping-jobs/{jobId}', [MappingJobController::class, 'show'])
     ->whereNumber(['course', 'program'])->whereUuid('jobId')->name('mapping-jobs.show');
+Route::post('/courseWizard/{course}/{program}/mapping-jobs/{jobId}/retry', [MappingJobController::class, 'retry'])
+    ->whereNumber(['course', 'program'])->whereUuid('jobId')->name('mapping-jobs.retry');
 
 // Course materials (wizard metadata) + file uploads
 Route::post('/courses/{course}/materials/{material}/files', [CourseMaterialFileController::class, 'store'])->name('course.material.files.store');
