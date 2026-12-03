@@ -54,4 +54,19 @@ class MappingJob extends Model
     {
         return $this->hasMany(MappingJobResult::class, 'job_id', 'job_id');
     }
+
+    /** Whether the page can offer a failed-pair retry. The retry endpoint checks these again. */
+    public function canRetryFailedPairs(): bool
+    {
+        // A failed job may still have missing results after a connection or import error.
+        // Only offer a retry when all outcomes are saved and there are actual pair errors.
+        if (!in_array($this->status, ['completed', 'failed'], true) || $this->errored_pairs < 1
+            || $this->processed_pairs + $this->errored_pairs !== $this->total_pairs) {
+            return false;
+        }
+
+        return $this->results()->count() === $this->total_pairs
+            && $this->results()->where('processed', true)->whereNull('error')->count() === $this->processed_pairs
+            && $this->results()->where('processed', false)->whereNotNull('error')->count() === $this->errored_pairs;
+    }
 }

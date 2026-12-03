@@ -87,6 +87,6 @@ class MappingJobController extends Controller
             'job_id', 'course_id', 'program_id', 'status',
             'total_clos', 'total_plos', 'total_pairs',
             'processed_pairs', 'mapped_pairs', 'errored_pairs',
-        ]), $status);
+        ]) + ['can_retry' => $job->canRetryFailedPairs()], $status);
     }
 }

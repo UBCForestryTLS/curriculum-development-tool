@@ -95,6 +95,7 @@ class MappingJobControllerTest extends TestCase
             'program_id' => $this->program->program_id, 'status' => 'importing',
             'total_clos' => 1, 'total_plos' => 3, 'total_pairs' => 3,
             'processed_pairs' => 2, 'mapped_pairs' => 1, 'errored_pairs' => 1,
+            'can_retry' => false,
         ]);
         $this->assertDatabaseCount('jobs', 0);
         Http::assertNothingSent();

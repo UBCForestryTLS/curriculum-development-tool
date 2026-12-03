@@ -58,8 +58,10 @@
 
                                     @foreach($course->programs as $index => $courseProgram)
                                         @php
-                                            $activeMappingJob = $activeMappingJobs->get($courseProgram->program_id);
-                                            $_inFlight = $activeMappingJob !== null;
+                                            $mappingJob = $mappingJobs->get($courseProgram->program_id);
+                                            $_inFlight = $mappingJob && in_array($mappingJob->status, \App\Models\MappingJob::ACTIVE_STATUSES, true);
+                                            $canRetryMapping = $mappingJob && $mappingJob->canRetryFailedPairs();
+                                            $hasFailedMappingJob = $mappingJob && $mappingJob->status === 'failed';
                                             $_hasAiSuggestions = $courseProgram->pivot->ai_suggestion_status
                                                 || in_array($courseProgram->program_id, $programsWithAiSuggestions);
                                             $_manualMapStarted = (bool) $courseProgram->pivot->manual_map_status;
@@ -77,7 +79,7 @@
                                                         </div>
                                                         <div class="modal-footer">
                                                             <button style="width:60px" type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">No</button>
-                                                            <button style="width:80px" type="button" class="btn btn-success btn-sm" onclick="generateAiSuggestions({{$course->course_id}}, {{$courseProgram->program_id}}, this)">Yes</button>
+                                                            <button style="width:80px" type="button" class="btn btn-success btn-sm" onclick="submitMappingJob({{$course->course_id}}, {{$courseProgram->program_id}}, this)">Yes</button>
                                                         </div>
                                                 </div>
                                             </div>
@@ -99,10 +101,10 @@
                                                     </button>
 
                                                     <!-- AI Suggestion button -->
-                                                    @if(!$_hasAiSuggestions || $_inFlight)
+                                                    @if(!$_hasAiSuggestions || $_inFlight || $canRetryMapping)
                                                         @php
-                                                            $_aiBtnClass     = ($_manualMapStarted && !$_inFlight) ? 'd-flex' : 'd-none';
-                                                            $_aiStatusClass  = (($_manualMapStarted || $_hasAiSuggestions) && $_inFlight) ? 'd-flex' : 'd-none';
+                                                            $_aiBtnClass     = ($_manualMapStarted && !$_inFlight && !$canRetryMapping) ? 'd-flex' : 'd-none';
+                                                            $_aiStatusClass  = (($_manualMapStarted || $_hasAiSuggestions) && ($_inFlight || $canRetryMapping)) ? 'd-flex' : 'd-none';
                                                         @endphp
                                                         <span id="buttonAISuggestionHeader-{{$course->course_id}}-{{$courseProgram->program_id}}"
                                                               class="btn btn-sm {{ $_aiBtnClass }} me-3 col-2 justify-content-center"
@@ -112,10 +114,10 @@
                                                             <img src="{{ asset('img/AISuggestionWhite.png') }}" alt="icon" style="height: 1em; width: auto;" class="me-1">
                                                             AI Suggestion
                                                         </span>
-                                                        <!-- AI status container (shown while polling for results) -->
+                                                        <!-- AI progress and retry controls -->
                                                         <div id="aiStatusHeader-{{$course->course_id}}-{{$courseProgram->program_id}}"
                                                              class="{{ $_aiStatusClass }} align-items-center me-3">
-                                                            <button id="aiCheckingHeader-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-secondary py-1 px-2" style="font-size: 0.75rem;" disabled>
+                                                            <button id="aiCheckingHeader-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-secondary py-1 px-2 {{ $_inFlight ? '' : 'd-none' }}" style="font-size: 0.75rem;" disabled>
                                                                 <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true" style="width: 0.75rem; height: 0.75rem;"></span>
                                                                 Waiting for AI suggestions...
                                                             </button>
@@ -123,6 +125,10 @@
                                                                     onclick="refreshAiSuggestions({{$course->course_id}}, {{$courseProgram->program_id}})">
                                                                 <i class="bi bi-arrow-clockwise me-1"></i>
                                                                 Refresh AI Suggestions
+                                                            </button>
+                                                            <button id="aiRetryHeader-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-sm btn-warning {{ $canRetryMapping ? '' : 'd-none' }}"
+                                                                    onclick="submitMappingJob({{$course->course_id}}, {{$courseProgram->program_id}}, this, true)">
+                                                                Retry failed pairs
                                                             </button>
                                                         </div>
                                                     @endif
@@ -167,18 +173,24 @@
 
                                                                 @php
                                                                     $_mappingOptionsClass = ($_manualMapStarted || $_hasAiSuggestions) ? 'd-none' : 'd-flex';
-                                                                    $_aiSuggestionsBtnHidden = $_inFlight;
+                                                                    $_aiSuggestionsBtnHidden = $_inFlight || $canRetryMapping;
                                                                     $_checkingBtnHidden      = !$_inFlight;
                                                                     $_refreshBtnHidden       = true; // To be shown only after a polling timeout
-                                                                    $_msgClass               = 'text-center fw-bold mt-2 mb-0' . ($_inFlight ? '' : ' d-none');
-                                                                    $_msgText                = $_inFlight ? 'An AI suggestion request is already in progress for this course/program. You can leave this page - results will appear automatically when ready.' : '';
+                                                                    $_msgClass = 'text-center fw-bold mt-2 mb-0' . (($_inFlight || $hasFailedMappingJob) ? '' : ' d-none');
+                                                                    $_msgText = '';
+                                                                    if ($_inFlight) {
+                                                                        $_msgText = 'An AI suggestion request is already in progress for this course/program. You can leave this page - results will appear automatically when ready.';
+                                                                    } elseif ($hasFailedMappingJob) {
+                                                                        $_msgText = "AI mapping did not finish successfully. {$mappingJob->errored_pairs} pair errors.";
+                                                                    }
                                                                 @endphp
                                                                 <div id="mappingOptions-{{$course->course_id}}-{{$courseProgram->program_id}}"
                                                                      class="{{ $_mappingOptionsClass }} justify-content-center gap-2"
                                                                      data-course-id="{{ $course->course_id }}"
                                                                      data-program-id="{{ $courseProgram->program_id }}"
                                                                      data-mapping-jobs-url="{{ route('mapping-jobs.store', ['course' => $course->course_id, 'program' => $courseProgram->program_id]) }}"
-                                                                     @if($_inFlight) data-mapping-job-id="{{ $activeMappingJob->job_id }}" @endif>
+                                                                     data-can-retry="{{ $canRetryMapping ? 'true' : 'false' }}"
+                                                                     @if($mappingJob) data-mapping-job-id="{{ $mappingJob->job_id }}" data-mapping-job-status="{{ $mappingJob->status }}" @endif>
                                                                     <button id="buttonManualMap[{{$course->course_id}}][{{$courseProgram->program_id}}]" type="button" class="btn btn-sm btn-primary col-3 py-2" onclick="showManualMapDiv({{$course->course_id}}, {{$courseProgram->program_id}})">Create Manually</button>
                                                                     <button id="buttonAISuggestionCenter-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-sm btn-primary col-3 py-2 {{ $_aiSuggestionsBtnHidden ? 'd-none' : '' }}"
                                                                             data-bs-toggle="modal" data-bs-target="#AiSuggestionConfirmation{{$course->course_id}}{{$courseProgram->program_id}}">
@@ -191,6 +203,10 @@
                                                                             onclick="refreshAiSuggestions({{$course->course_id}}, {{$courseProgram->program_id}})">
                                                                         <i class="bi bi-arrow-clockwise me-2"></i>
                                                                         Refresh AI Suggestions
+                                                                    </button>
+                                                                    <button id="aiRetryCenter-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-sm btn-warning col-3 py-2 {{ $canRetryMapping ? '' : 'd-none' }}"
+                                                                            onclick="submitMappingJob({{$course->course_id}}, {{$courseProgram->program_id}}, this, true)">
+                                                                        Retry failed pairs
                                                                     </button>
                                                                 </div>
                                                                 <p id="aiStatusMessage-{{$course->course_id}}-{{$courseProgram->program_id}}" class="{{ $_msgClass }}" role="status">{{ $_msgText }}</p>
@@ -441,7 +457,10 @@
 
         // Keep watching the same job after navigating back, even if someone else started it.
         document.querySelectorAll('[data-mapping-job-id]').forEach((el) => {
-            pollForResults(el.dataset.courseId, el.dataset.programId);
+            // Finished jobs stay on the page for retries, but should not restart polling or reload it.
+            if (['pending', 'in_progress', 'importing'].includes(el.dataset.mappingJobStatus)) {
+                pollForResults(el.dataset.courseId, el.dataset.programId);
+            }
         });
 
         // $("form").submit(function (e) {
@@ -536,11 +555,12 @@
 
                 document.getElementById(`ManualMapBody-${course_id}-${program_id}`).style.display = "block";
 
-                const inFlight = Boolean(div.dataset.mappingJobId);
+                const showJobStatus = ['pending', 'in_progress', 'importing'].includes(div.dataset.mappingJobStatus)
+                    || div.dataset.canRetry === 'true';
                 const headerBtn    = document.getElementById(`buttonAISuggestionHeader-${course_id}-${program_id}`);
                 const headerStatus = document.getElementById(`aiStatusHeader-${course_id}-${program_id}`);
-                setHidden(headerBtn,    inFlight);
-                setHidden(headerStatus, !inFlight);
+                setHidden(headerBtn,    showJobStatus);
+                setHidden(headerStatus, !showJobStatus);
             }).catch(error => {
                 console.error('Unable to enable manual mapping:', error);
                 alert('We could not open manual mapping right now. Please try again later.');
@@ -606,6 +626,7 @@
     }
 
     function enterCheckingState(courseId, programId, message) {
+        setRetryAvailable(courseId, programId, false);
         const aiBtnHeader = document.getElementById(`buttonAISuggestionHeader-${courseId}-${programId}`);
         const aiBtnCenter = document.getElementById(`buttonAISuggestionCenter-${courseId}-${programId}`);
         if (aiBtnHeader) aiBtnHeader.classList.add('d-none');
@@ -657,16 +678,28 @@
         pollForResults(courseId, programId);
     }
 
-    async function generateAiSuggestions(courseId, programId, yesButton) {
-        if (yesButton.disabled) return;
-        yesButton.disabled = true;
-        const originalText = yesButton.innerHTML;
-        yesButton.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Submitting...';
+    function setRetryAvailable(courseId, programId, available) {
+        document.getElementById(`mappingOptions-${courseId}-${programId}`).dataset.canRetry = String(available);
+        ['Header', 'Center'].forEach(loc => {
+            setHidden(document.getElementById(`aiRetry${loc}-${courseId}-${programId}`), !available);
+        });
+    }
+
+    // Both buttons follow the returned job. A retry creates a job for saved failed pairs only.
+    async function submitMappingJob(courseId, programId, button, retryFailedPairs = false) {
+        if (button.disabled) return;
+        button.disabled = true;
+        const originalText = button.innerHTML;
+        button.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Submitting...';
 
         const options = document.getElementById(`mappingOptions-${courseId}-${programId}`);
+        let url = options.dataset.mappingJobsUrl;
+        if (retryFailedPairs) {
+            url += `/${options.dataset.mappingJobId}/retry`;
+        }
         try {
             // Laravel reuses an active job, so two users starting at once won't queue it twice.
-            const response = await fetch(options.dataset.mappingJobsUrl, {
+            const response = await fetch(url, {
                 method: 'POST',
                 headers: {
                     'X-CSRF-TOKEN': '{{ csrf_token() }}',
@@ -675,7 +708,7 @@
             });
             const job = await response.json();
             if (!response.ok) {
-                throw new Error(job.message || 'Unable to start AI suggestions. Please try again.');
+                throw new Error(job.message || 'Unable to submit the mapping request. Please try again.');
             }
             if (!job.job_id) {
                 throw new Error('No job ID was returned. Reload the page to check whether the request was saved.');
@@ -685,10 +718,10 @@
             hideAiModal(courseId, programId);
             pollForResults(courseId, programId);
         } catch (error) {
-            alert('Error starting AI suggestions: ' + error.message);
+            alert('Error submitting AI suggestions: ' + error.message);
         } finally {
-            yesButton.disabled = false;
-            yesButton.innerHTML = originalText;
+            button.disabled = false;
+            button.innerHTML = originalText;
         }
     }
 
@@ -732,6 +765,7 @@
                 }
                 if (job.status === 'failed') {
                     mappingPolls.delete(key);
+                    setRetryAvailable(courseId, programId, job.can_retry === true);
                     enterManualRefreshState(courseId, programId,
                         `AI mapping stopped before everything completed. ${job.processed_pairs} pairs processed, ${job.errored_pairs} pair errors. ` +
                         'Save any manual changes, then refresh to see the latest saved suggestions.');

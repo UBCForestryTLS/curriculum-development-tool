@@ -433,13 +433,21 @@ class CourseWizardController extends Controller
             $description = "";
         }
 
-        // Resume active jobs from Laravel's saved progress when someone comes back to this page.
+        // Restore the latest job and its retry option when someone comes back to this page.
         // Loading the wizard should not need a request to the mapping service.
         $programIds = $coursePrograms->pluck('program_id');
-        $activeMappingJobs = MappingJob::where('course_id', $course_id)
+        $mappingJobs = MappingJob::where('course_id', $course_id)
             ->whereIn('program_id', $programIds)
-            ->whereIn('status', MappingJob::ACTIVE_STATUSES)
-            ->get(['job_id', 'program_id'])
+            // Follow the retry instead of its original job, even if they were created in the same second.
+            ->whereNotExists(function ($query) {
+                $query->selectRaw('1')->from('mapping_jobs as retries')
+                    ->whereColumn('retries.retry_of_job_id', 'mapping_jobs.job_id');
+            })
+            ->orderByDesc('created_at')->orderByDesc('job_id')
+            ->get(['job_id', 'program_id', 'status', 'total_pairs', 'processed_pairs', 'errored_pairs'])
+            // An active job takes priority over old failures, including when creation times tie.
+            ->sortByDesc(fn ($job) => in_array($job->status, MappingJob::ACTIVE_STATUSES, true))
+            ->unique('program_id')
             ->keyBy('program_id');
 
         // The new worker saves suggestions without setting the old service's completion flag.
@@ -455,7 +463,7 @@ class CourseWizardController extends Controller
             ->with('isEditor', $isEditor)->with('isViewer', $isViewer)->with('courseUsers', $courseUsers)->with('standardsOutcomeMapCount', $standardsOutcomeMapCount)
             ->with('outcomeMapsCountPerProgram', $outcomeMapsCountPerProgram)->with('outcomeMapsCountPerProgramCLO', $outcomeMapsCountPerProgramCLO)->with('standard_categories', $standard_categories)
             ->with('expectedStandardOutcomeMapCount', $expectedStandardOutcomeMapCount)->with('expectedProgramOutcomeMapCount', $expectedProgramOutcomeMapCount)->with('hasNonAlignedCLO', $hasNonAlignedCLO)->with('l_outcomes', $l_outcomes)
-            ->with('activeMappingJobs', $activeMappingJobs)->with('programsWithAiSuggestions', $programsWithAiSuggestions);
+            ->with('mappingJobs', $mappingJobs)->with('programsWithAiSuggestions', $programsWithAiSuggestions);
     }
 
     public function step6($course_id, Request $request)
