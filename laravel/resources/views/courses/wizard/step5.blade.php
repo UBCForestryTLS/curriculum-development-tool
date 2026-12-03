@@ -57,6 +57,13 @@
                                 <div class="programsAccordions" style="width:100%">
 
                                     @foreach($course->programs as $index => $courseProgram)
+                                        @php
+                                            $activeMappingJob = $activeMappingJobs->get($courseProgram->program_id);
+                                            $_inFlight = $activeMappingJob !== null;
+                                            $_hasAiSuggestions = $courseProgram->pivot->ai_suggestion_status
+                                                || in_array($courseProgram->program_id, $programsWithAiSuggestions);
+                                            $_manualMapStarted = (bool) $courseProgram->pivot->manual_map_status;
+                                        @endphp
 
                                         <div class="modal fade" id="AiSuggestionConfirmation{{$course->course_id}}{{$courseProgram->program_id}}" tabindex="-1" role="dialog" aria-labelledby="AiSuggestionConfirmation" aria-hidden="true">
                                             <div class="modal-dialog modal-lg" role="document">
@@ -66,11 +73,11 @@
                                                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                                                     </div>
                                                         <div class="modal-body">
-                                                            <p>Are you sure you want to proceed? AI Suggestions can only generated once.</p>
+                                                            <p>Generate AI suggestions for this course and program? Your saved mappings will not be changed.</p>
                                                         </div>
                                                         <div class="modal-footer">
                                                             <button style="width:60px" type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">No</button>
-                                                            <button style="width:80px" type="button" class="btn btn-success btn-sm" onclick="generateAiSuggestions({{$course->course_id}}, {{$courseProgram->program_id}})">Yes</button>
+                                                            <button style="width:80px" type="button" class="btn btn-success btn-sm" onclick="generateAiSuggestions({{$course->course_id}}, {{$courseProgram->program_id}}, this)">Yes</button>
                                                         </div>
                                                 </div>
                                             </div>
@@ -92,12 +99,10 @@
                                                     </button>
 
                                                     <!-- AI Suggestion button -->
-                                                    @if(!$courseProgram->pivot->ai_suggestion_status)
+                                                    @if(!$_hasAiSuggestions || $_inFlight)
                                                         @php
-                                                            $_inFlight         = isset($aiSuggestionInFlight) && !empty($aiSuggestionInFlight[$courseProgram->program_id]);
-                                                            $_manualMapStarted = (bool) $courseProgram->pivot->manual_map_status;
                                                             $_aiBtnClass     = ($_manualMapStarted && !$_inFlight) ? 'd-flex' : 'd-none';
-                                                            $_aiStatusClass  = ($_manualMapStarted && $_inFlight)  ? 'd-flex' : 'd-none';
+                                                            $_aiStatusClass  = (($_manualMapStarted || $_hasAiSuggestions) && $_inFlight) ? 'd-flex' : 'd-none';
                                                         @endphp
                                                         <span id="buttonAISuggestionHeader-{{$course->course_id}}-{{$courseProgram->program_id}}"
                                                               class="btn btn-sm {{ $_aiBtnClass }} me-3 col-2 justify-content-center"
@@ -109,10 +114,7 @@
                                                         </span>
                                                         <!-- AI status container (shown while polling for results) -->
                                                         <div id="aiStatusHeader-{{$course->course_id}}-{{$courseProgram->program_id}}"
-                                                             class="{{ $_aiStatusClass }} align-items-center me-3"
-                                                             data-course-id="{{ $course->course_id }}"
-                                                             data-program-id="{{ $courseProgram->program_id }}"
-                                                             @if($_manualMapStarted && $_inFlight) data-poll-on-load="true" @endif>
+                                                             class="{{ $_aiStatusClass }} align-items-center me-3">
                                                             <button id="aiCheckingHeader-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-secondary py-1 px-2" style="font-size: 0.75rem;" disabled>
                                                                 <span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true" style="width: 0.75rem; height: 0.75rem;"></span>
                                                                 Waiting for AI suggestions...
@@ -164,8 +166,7 @@
                                                             @if ($courseProgram->programLearningOutcomes->count() > 0)
 
                                                                 @php
-                                                                    $_inFlight = isset($aiSuggestionInFlight) && !empty($aiSuggestionInFlight[$courseProgram->program_id]);
-                                                                    $_mappingOptionsClass = ($courseProgram->pivot->manual_map_status || $courseProgram->pivot->ai_suggestion_status) ? 'd-none' : 'd-flex';
+                                                                    $_mappingOptionsClass = ($_manualMapStarted || $_hasAiSuggestions) ? 'd-none' : 'd-flex';
                                                                     $_aiSuggestionsBtnHidden = $_inFlight;
                                                                     $_checkingBtnHidden      = !$_inFlight;
                                                                     $_refreshBtnHidden       = true; // To be shown only after a polling timeout
@@ -176,7 +177,8 @@
                                                                      class="{{ $_mappingOptionsClass }} justify-content-center gap-2"
                                                                      data-course-id="{{ $course->course_id }}"
                                                                      data-program-id="{{ $courseProgram->program_id }}"
-                                                                     @if($_inFlight) data-poll-on-load="true" @endif>
+                                                                     data-mapping-jobs-url="{{ route('mapping-jobs.store', ['course' => $course->course_id, 'program' => $courseProgram->program_id]) }}"
+                                                                     @if($_inFlight) data-mapping-job-id="{{ $activeMappingJob->job_id }}" @endif>
                                                                     <button id="buttonManualMap[{{$course->course_id}}][{{$courseProgram->program_id}}]" type="button" class="btn btn-sm btn-primary col-3 py-2" onclick="showManualMapDiv({{$course->course_id}}, {{$courseProgram->program_id}})">Create Manually</button>
                                                                     <button id="buttonAISuggestionCenter-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-sm btn-primary col-3 py-2 {{ $_aiSuggestionsBtnHidden ? 'd-none' : '' }}"
                                                                             data-bs-toggle="modal" data-bs-target="#AiSuggestionConfirmation{{$course->course_id}}{{$courseProgram->program_id}}">
@@ -191,9 +193,9 @@
                                                                         Refresh AI Suggestions
                                                                     </button>
                                                                 </div>
-                                                                <p id="aiStatusMessage-{{$course->course_id}}-{{$courseProgram->program_id}}" class="{{ $_msgClass }}">{{ $_msgText }}</p>
+                                                                <p id="aiStatusMessage-{{$course->course_id}}-{{$courseProgram->program_id}}" class="{{ $_msgClass }}" role="status">{{ $_msgText }}</p>
                                                                 <!-- list of course learning outcome accordions with mapping form -->
-                                                                <div id= "ManualMapBody-{{$course->course_id}}-{{$courseProgram->program_id}}" class="cloAccordions mb-4" @if(!$courseProgram->pivot->manual_map_status && !$courseProgram->pivot->ai_suggestion_status) style="display: none;" @endif>
+                                                                <div id= "ManualMapBody-{{$course->course_id}}-{{$courseProgram->program_id}}" class="cloAccordions mb-4" @if(!$_manualMapStarted && !$_hasAiSuggestions) style="display: none;" @endif>
                                                                     @foreach($l_outcomes as $index => $courseLearningOutcome)
                                                                         <div class="accordion" id="accordionGroup{{$courseProgram->program_id}}-{{$courseLearningOutcome->l_outcome_id}}">
                                                                             <div class="accordion-item mb-2">
@@ -437,20 +439,9 @@
             add();
         });
 
-        // Auto-resume polling for any (course, program) that was rendered with an
-        // in-flight AI suggestion request (rendered in the "Checking..." state by Blade).
-        // This handles: same-user-navigated-back, different-user-on-same-page.
-        const startedPairs = new Set();
-        document.querySelectorAll('[data-poll-on-load="true"]').forEach((el) => {
-            const courseId = el.getAttribute('data-course-id');
-            const programId = el.getAttribute('data-program-id');
-            if (!courseId || !programId) return;
-            const key = `${courseId}-${programId}`;
-            if (startedPairs.has(key)) return;
-            startedPairs.add(key);
-            // Both the header and center status containers can carry the same data
-            // attributes; Set dedupes so we only kick off one polling loop per pair.
-            pollForResults(parseInt(courseId, 10), parseInt(programId, 10));
+        // Keep watching the same job after navigating back, even if someone else started it.
+        document.querySelectorAll('[data-mapping-job-id]').forEach((el) => {
+            pollForResults(el.dataset.courseId, el.dataset.programId);
         });
 
         // $("form").submit(function (e) {
@@ -545,7 +536,7 @@
 
                 document.getElementById(`ManualMapBody-${course_id}-${program_id}`).style.display = "block";
 
-                const inFlight = div.getAttribute('data-poll-on-load') === 'true';
+                const inFlight = Boolean(div.dataset.mappingJobId);
                 const headerBtn    = document.getElementById(`buttonAISuggestionHeader-${course_id}-${program_id}`);
                 const headerStatus = document.getElementById(`aiStatusHeader-${course_id}-${program_id}`);
                 setHidden(headerBtn,    inFlight);
@@ -576,6 +567,7 @@
 
     const AI_POLL_INTERVAL_MS = 5000;
     const AI_POLL_MAX_ATTEMPTS = 120; // ~10 minutes
+    const mappingPolls = new Map();
 
     const AI_MSG_CHECKING =
         "Generating AI suggestions can take some time depending on how many PLOs and CLOs there are. " +
@@ -636,6 +628,7 @@
     }
 
     function enterManualRefreshState(courseId, programId, message = AI_MSG_TIMED_OUT) {
+        setHidden(document.getElementById(`aiStatusHeader-${courseId}-${programId}`), false);
         ['Header', 'Center'].forEach(loc => {
             const checking = document.getElementById(`aiChecking${loc}-${courseId}-${programId}`);
             const refresh  = document.getElementById(`aiRefresh${loc}-${courseId}-${programId}`);
@@ -651,125 +644,118 @@
     }
 
     function refreshAiSuggestions(courseId, programId) {
-        enterCheckingState(courseId, programId, AI_MSG_CHECKING);
+        const options = document.getElementById(`mappingOptions-${courseId}-${programId}`);
+        if (['completed', 'failed'].includes(options.dataset.mappingJobStatus)) {
+            // Refreshing should not discard manual changes made while the worker was running.
+            if (hasUnsavedChanges) {
+                enterManualRefreshState(courseId, programId, 'Save your unsaved changes before reloading to see the latest suggestions.');
+            } else {
+                window.location.reload();
+            }
+            return;
+        }
         pollForResults(courseId, programId);
     }
 
-    async function generateAiSuggestions(courseId, programId) {
-        const yesButton = event.target;
+    async function generateAiSuggestions(courseId, programId, yesButton) {
+        if (yesButton.disabled) return;
         yesButton.disabled = true;
         const originalText = yesButton.innerHTML;
         yesButton.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Submitting...';
 
-        // Pre-submit in-flight check: catches the race where another user (or this user
-        // in another tab) already submitted in the seconds between page render and click.
+        const options = document.getElementById(`mappingOptions-${courseId}-${programId}`);
         try {
-            const checkRes = await fetch(`/courseWizard/${courseId}/${programId}/check-in-flight`, {
+            // Laravel reuses an active job, so two users starting at once won't queue it twice.
+            const response = await fetch(options.dataset.mappingJobsUrl, {
                 method: 'POST',
                 headers: {
                     'X-CSRF-TOKEN': '{{ csrf_token() }}',
-                    'Content-Type': 'application/json',
                     'Accept': 'application/json',
                 },
-                body: JSON.stringify({}),
             });
-            if (checkRes.ok) {
-                const checkData = await checkRes.json();
-                if (checkData.in_flight) {
-                    hideAiModal(courseId, programId);
-                    enterCheckingState(courseId, programId,
-                        "An AI suggestion request was already submitted (possibly by another user). " +
-                        "Polling for results - this can take some time.");
-                    pollForResults(courseId, programId);
-                    yesButton.disabled = false;
-                    yesButton.innerHTML = originalText;
-                    return;
-                }
-            }
-        } catch (err) {
-            console.warn('Pre-click in-flight check failed, proceeding with submission:', err);
-        }
-
-        fetch(`/courseWizard/${courseId}/${programId}/generate-ai-suggestions`, {
-            method: 'POST',
-            headers: {
-                'X-CSRF-TOKEN': '{{ csrf_token() }}',
-                'Content-Type': 'application/json',
-                'Accept': 'application/json',
-            },
-            body: JSON.stringify({
-                course_id: courseId,
-                program_id: programId,
-            })
-        })
-        .then(response => {
+            const job = await response.json();
             if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
+                throw new Error(job.message || 'Unable to start AI suggestions. Please try again.');
             }
-            return response.json();
-        })
-        .then(data => {
-            console.log('AI suggestion response:', data);
-
-            if (data.status === 'success') {
-                hideAiModal(courseId, programId);
-                enterCheckingState(courseId, programId, AI_MSG_CHECKING);
-                pollForResults(courseId, programId);
-            } else {
-                throw new Error(data.message || 'Unknown error');
+            if (!job.job_id) {
+                throw new Error('No job ID was returned. Reload the page to check whether the request was saved.');
             }
-        })
-        .catch(error => {
-            console.error('Error:', error);
-            alert('Error generating AI suggestions: ' + error.message + '\n\nPlease try again.');
-        })
-        .finally(() => {
+            options.dataset.mappingJobId = job.job_id;
+            options.dataset.mappingJobStatus = job.status;
+            hideAiModal(courseId, programId);
+            pollForResults(courseId, programId);
+        } catch (error) {
+            alert('Error starting AI suggestions: ' + error.message);
+        } finally {
             yesButton.disabled = false;
             yesButton.innerHTML = originalText;
-        });
+        }
     }
 
     function pollForResults(courseId, programId) {
-        let attempts = 0;
+        const options = document.getElementById(`mappingOptions-${courseId}-${programId}`);
+        const jobId = options.dataset.mappingJobId;
+        if (!jobId) return;
 
-        const interval = setInterval(async () => {
+        const key = `${courseId}-${programId}`;
+        if (mappingPolls.has(key)) return;
+        mappingPolls.set(key, true);
+        let attempts = 0;
+        enterCheckingState(courseId, programId, AI_MSG_CHECKING);
+
+        // These GETs only read Laravel's saved progress. The queued worker does the AWS work.
+        const checkProgress = async () => {
             attempts++;
             try {
-                const response = await fetch(`/courseWizard/${courseId}/${programId}/check-ai-results`, {
-                    method: 'POST',
-                    headers: {
-                        'X-CSRF-TOKEN': '{{ csrf_token() }}',
-                        'Content-Type': 'application/json',
-                        'Accept': 'application/json',
-                    },
-                    body: JSON.stringify({ course_id: courseId, program_id: programId }),
+                const response = await fetch(`${options.dataset.mappingJobsUrl}/${jobId}`, {
+                    headers: { 'Accept': 'application/json' },
                 });
-
+                if ([401, 403, 404].includes(response.status)) {
+                    mappingPolls.delete(key);
+                    enterManualRefreshState(courseId, programId, 'Unable to access this mapping job. Reload the page to check your access.');
+                    return;
+                }
                 if (!response.ok) {
-                    throw new Error(`HTTP error! status: ${response.status}`);
+                    throw new Error(`Progress check failed (HTTP ${response.status}).`);
                 }
 
-                const data = await response.json();
-
-                if (data.status === 'complete') {
-                    clearInterval(interval);
+                const job = await response.json();
+                options.dataset.mappingJobStatus = job.status;
+                if (job.status === 'completed') {
+                    mappingPolls.delete(key);
                     if (hasUnsavedChanges) {
                         enterManualRefreshState(courseId, programId, AI_MSG_READY_UNSAVED);
                     } else {
                         window.location.reload();
                     }
-                } else if (attempts >= AI_POLL_MAX_ATTEMPTS) {
-                    clearInterval(interval);
-                    enterManualRefreshState(courseId, programId);
+                    return;
                 }
+                if (job.status === 'failed') {
+                    mappingPolls.delete(key);
+                    enterManualRefreshState(courseId, programId,
+                        `AI mapping stopped before everything completed. ${job.processed_pairs} pairs processed, ${job.errored_pairs} pair errors. ` +
+                        'Save any manual changes, then refresh to see the latest saved suggestions.');
+                    return;
+                }
+
+                // Processed pairs and errors are counted separately. Importing still needs to
+                // finish before we reload, otherwise the new suggestions may not be saved yet.
+                let message = `${job.processed_pairs + job.errored_pairs} of ${job.total_pairs} pairs finished (${job.errored_pairs} errors). `;
+                message += job.status === 'importing' ? 'Saving AI suggestions...' : AI_MSG_CHECKING;
+                enterCheckingState(courseId, programId, message);
             } catch (err) {
-                console.error('Polling error:', err);
-                if (attempts >= AI_POLL_MAX_ATTEMPTS) {
-                    clearInterval(interval);
-                    enterManualRefreshState(courseId, programId);
-                }
+                console.warn('Unable to check mapping progress:', err);
             }
-        }, AI_POLL_INTERVAL_MS);
+
+            if (attempts >= AI_POLL_MAX_ATTEMPTS) {
+                mappingPolls.delete(key);
+                enterManualRefreshState(courseId, programId);
+                return;
+            }
+            // Wait for this check to finish before scheduling another, so slow responses don't overlap.
+            setTimeout(checkProgress, AI_POLL_INTERVAL_MS);
+        };
+        checkProgress();
     }
 
 </script>

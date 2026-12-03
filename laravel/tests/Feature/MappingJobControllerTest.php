@@ -120,6 +120,7 @@ class MappingJobControllerTest extends TestCase
         $this->assertDatabaseCount('jobs', 0);
     }
 
+
     #[TestWith(['course'])]
     #[TestWith(['program'])]
     public function test_progress_and_retry_reject_a_job_from_another_course_or_program(string $differentScope): void
