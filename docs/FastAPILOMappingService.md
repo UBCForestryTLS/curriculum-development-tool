@@ -1,5 +1,65 @@
 # FastAPI LO Mapping Service
 
+## Mapping API (Bedrock refactor)
+
+The course mapping wizard now uses `python/services/lo_mapping_api`. Laravel queues the work, calls the API in batches, imports results and saves AI suggestions. Manual mappings stay unchanged. AWS deployment and full-flow testing are still pending; batch size and concurrency are starting values.
+
+### Local setup
+
+Use Python 3.11 or newer. From the project root:
+
+```bash
+cd python/services/lo_mapping_api
+python3 -m venv env
+source env/bin/activate
+python -m pip install -r requirements-dev.txt
+```
+
+Copy `.env.example` to `.env` if you do not already have one. Set `AWS_REGION` and `LO_MAPPING_DYNAMODB_TABLE` to the Canadian region and table chosen for this environment. The example table name is a placeholder. The API needs an existing DynamoDB table with string keys `pk` (partition key) and `sk` (sort key); it does not create the table.
+
+The example uses Bedrock model `qwen.qwen3-32b-v1:0` in `us-west-2`, with batches of up to 12 pairs and concurrency 2. Python reads `.env` from the current directory, so run these commands from `lo_mapping_api/`. Shell environment values override the file.
+
+For local AWS access, use your configured SSO profile in this terminal:
+
+```bash
+export AWS_PROFILE=your-profile-name
+aws sso login --profile "$AWS_PROFILE"
+```
+
+The AWS role needs access to the configured DynamoDB table and Bedrock model. Once the table is available, create a mapping API credential:
+
+```bash
+python -m app.manage_api_keys create
+```
+
+Copy the returned ID and secret into Laravel's server-side configuration, as shown in [Setup](./Setup.md#ai-mapping-bedrock-refactor). DynamoDB stores only the secret's hash; the original secret is shown once. To revoke a credential, run `python -m app.manage_api_keys revoke KEY_ID`.
+
+Start the local API on a separate port from the existing services:
+
+```bash
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8004
+```
+
+`GET /health` confirms the API is running, but does not check AWS access. Actual mapping requests use real DynamoDB and Bedrock, even when the API runs locally.
+
+### Routes and tests
+
+All `/jobs` routes require `X-API-Key-ID` and `X-API-Key-Secret`. Laravel's API client sends them automatically.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /jobs` | Save a job and its CLO–PLO pairs. |
+| `POST /jobs/{job_id}/run` | Process one batch and return progress. |
+| `GET /jobs/{job_id}` | Read saved status and counts. |
+| `GET /jobs/{job_id}/results` | Read saved outcomes, with `limit` and `cursor` for pagination. |
+| `POST /jobs/{job_id}/retry` | Create a new job for the finished job's failed pairs only. |
+
+Run `python -m pytest` from `lo_mapping_api/` for the automated tests. These use simulated AWS responses. Laravel test commands are in [Setup](./Setup.md#running-tests).
+
+## Legacy SageMaker service
+
+The remaining sections describe `python/services/lo_mapping_service`, which is still in the repository. Its S3, SageMaker and callback setup is separate from the Bedrock API above.
+
 ## Overview
 
 The Learning Outcome Mapping Service is a FastAPI application that maps CLOs to PLOs or standards using an LLM (Qwen/Qwen3-8B).
