@@ -12,6 +12,7 @@ use App\Models\Department;
 use App\Models\Faculty;
 use App\Models\LearningActivity;
 use App\Models\LearningOutcome;
+use App\Models\MappingJob;
 use App\Models\MappingScale;
 use App\Models\OptionalPrioritiesSubdescription;
 use App\Models\OptionalPriorityCategories;
@@ -432,21 +433,37 @@ class CourseWizardController extends Controller
             $description = "";
         }
 
-        // Query lo_mapping_service for in-flight AI suggestion requests so we can
-        // render each program in the correct state (Checking... vs AI Suggestion button)
-        // even when the request was triggered by a different user or session.
-        $programIds = $coursePrograms->pluck('program_id')->map(fn($id) => $id)->all();
-        $aiSuggestionInFlight = \App\Http\Controllers\CourseProgramController::getInFlightStatuses(
-            $course_id,
-            $programIds
-        );
+        // Restore the latest job and its retry option when someone comes back to this page.
+        // Loading the wizard should not need a request to the mapping service.
+        $programIds = $coursePrograms->pluck('program_id');
+        $mappingJobs = MappingJob::where('course_id', $course_id)
+            ->whereIn('program_id', $programIds)
+            // Follow the retry instead of its original job, even if they were created in the same second.
+            ->whereNotExists(function ($query) {
+                $query->selectRaw('1')->from('mapping_jobs as retries')
+                    ->whereColumn('retries.retry_of_job_id', 'mapping_jobs.job_id');
+            })
+            ->orderByDesc('created_at')->orderByDesc('job_id')
+            ->get(['job_id', 'program_id', 'status', 'total_pairs', 'processed_pairs', 'errored_pairs'])
+            // An active job takes priority over old failures, including when creation times tie.
+            ->sortByDesc(fn ($job) => in_array($job->status, MappingJob::ACTIVE_STATUSES, true))
+            ->unique('program_id')
+            ->keyBy('program_id');
+
+        // The new worker saves suggestions without setting the old service's completion flag.
+        $programsWithAiSuggestions = DB::table('outcome_map_ai_suggestions')
+            ->join('learning_outcomes', 'learning_outcomes.l_outcome_id', '=', 'outcome_map_ai_suggestions.l_outcome_id')
+            ->join('program_learning_outcomes', 'program_learning_outcomes.pl_outcome_id', '=', 'outcome_map_ai_suggestions.pl_outcome_id')
+            ->where('learning_outcomes.course_id', $course_id)
+            ->whereIn('program_learning_outcomes.program_id', $programIds)
+            ->distinct()->pluck('program_learning_outcomes.program_id')->all();
 
         return view('courses.wizard.step5')->with('course', $course)->with('courseDescription', $description)->with('faculties', $faculties)->with('departments', $departments)->with('campuses', $campuses)
             ->with('user', $user)->with('oAct', $oAct)->with('oAss', $oAss)->with('outcomeMapsCount', $outcomeMapsCount)
             ->with('isEditor', $isEditor)->with('isViewer', $isViewer)->with('courseUsers', $courseUsers)->with('standardsOutcomeMapCount', $standardsOutcomeMapCount)
             ->with('outcomeMapsCountPerProgram', $outcomeMapsCountPerProgram)->with('outcomeMapsCountPerProgramCLO', $outcomeMapsCountPerProgramCLO)->with('standard_categories', $standard_categories)
             ->with('expectedStandardOutcomeMapCount', $expectedStandardOutcomeMapCount)->with('expectedProgramOutcomeMapCount', $expectedProgramOutcomeMapCount)->with('hasNonAlignedCLO', $hasNonAlignedCLO)->with('l_outcomes', $l_outcomes)
-            ->with('aiSuggestionInFlight', $aiSuggestionInFlight);
+            ->with('mappingJobs', $mappingJobs)->with('programsWithAiSuggestions', $programsWithAiSuggestions);
     }
 
     public function step6($course_id, Request $request)
