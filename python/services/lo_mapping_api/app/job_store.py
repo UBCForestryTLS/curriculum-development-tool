@@ -42,6 +42,14 @@ class MappingJobStore:
         """Use the configured DynamoDB table, or a supplied table for tests."""
         if table is None:
             settings = get_settings()
+            # The SDK defaults can wait longer than the gateway's 30 second limit.
+            # Keep these calls short and let Laravel handle retries instead of adding more waiting here.
+            # This limits each DynamoDB call, not the whole API request.
+            config = Config(
+                connect_timeout=2,
+                read_timeout=3,
+                retries={"mode": "standard", "total_max_attempts": 1},
+            ).merge(config or Config())
             # This points to an existing table; it does not create one.
             table = boto3.resource("dynamodb", region_name=settings.aws_region, config=config).Table(
                 settings.dynamodb_table_name

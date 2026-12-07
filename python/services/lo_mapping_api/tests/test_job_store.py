@@ -3,6 +3,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from botocore.config import Config
 from botocore.exceptions import ClientError, EndpointConnectionError
 
 from app.api_key_store import ApiKeyStore
@@ -14,6 +15,24 @@ from app.job_store import MappingJobConflictError, MappingJobLockError, MappingJ
 @pytest.fixture
 def store(table):
     return MappingJobStore(table)
+
+
+@pytest.mark.parametrize("config", [None, Config(max_pool_connections=3)])
+def test_default_store_bounds_requests_and_keeps_custom_options(table, monkeypatch, tmp_path, config):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("AWS_REGION", "ca-central-1")
+    monkeypatch.setenv("LO_MAPPING_DYNAMODB_TABLE", table.name)
+
+    # Use the normal constructor against Moto, including a config with only a pool override.
+    store = MappingJobStore(config=config)
+    assert store.table.name == table.name
+    assert store.get(uuid4()) is None
+    actual = store.table.meta.client.meta.config
+    assert actual.region_name == "ca-central-1"
+    assert actual.connect_timeout == 2 and actual.read_timeout == 3
+    assert actual.retries["total_max_attempts"] == 1
+    if config is not None:
+        assert actual.max_pool_connections == 3
 
 
 @pytest.fixture

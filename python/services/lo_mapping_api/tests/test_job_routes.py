@@ -210,6 +210,7 @@ def test_job_routes_reject_invalid_job_ids_before_accessing_storage(client, monk
             "stop",
         ),
         (EndpointConnectionError(endpoint_url="https://private-storage-details.invalid"), "retry"),
+        (ReadTimeoutError(endpoint_url="https://private-storage-details.invalid"), "retry"),
         (
             ClientError({
                 "Error": {"Code": "ProvisionedThroughputExceededException", "Message": "private-storage-details"},
@@ -218,7 +219,7 @@ def test_job_routes_reject_invalid_job_ids_before_accessing_storage(client, monk
             "retry",
         ),
     ],
-    ids=["aws-error", "connection-error", "throttling"],
+    ids=["aws-error", "connection-error", "read-timeout", "throttling"],
 )
 def test_storage_failures_return_503_without_exposing_details(
     client, job_payload, monkeypatch, operation, storage_error, action

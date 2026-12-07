@@ -2,7 +2,7 @@ import json
 from unittest.mock import Mock
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError
+from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError, ReadTimeoutError
 from fastapi import Depends
 from fastapi.testclient import TestClient
 
@@ -132,8 +132,9 @@ def test_invalid_stored_credentials_are_rejected(client, api_headers, table, sto
             "stop",
         ),
         (EndpointConnectionError(endpoint_url="https://sensitive-request-details.invalid"), "retry"),
+        (ReadTimeoutError(endpoint_url="https://sensitive-request-details.invalid"), "retry"),
     ],
-    ids=["access-denied", "connection-failed"],
+    ids=["access-denied", "connection-failed", "read-timeout"],
 )
 def test_lookup_failures_return_a_service_error_without_aws_details(
     client, api_headers, monkeypatch, aws_error, action

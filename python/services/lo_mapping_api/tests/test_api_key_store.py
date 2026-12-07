@@ -82,15 +82,21 @@ def test_get_requests_a_strongly_consistent_read(table, monkeypatch):
     assert get_item.call_args.kwargs["ConsistentRead"] is True
 
 
-def test_store_uses_the_configured_region_and_table(table, monkeypatch, tmp_path):
+def test_store_uses_the_configured_table_with_bounded_requests(table, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("AWS_REGION", "ca-central-1")
     monkeypatch.setenv("LO_MAPPING_DYNAMODB_TABLE", table.name)
     credentials = generate_api_key()
 
-    record = ApiKeyStore().create(credentials)
+    store = ApiKeyStore()
+    record = store.create(credentials)
 
     assert ApiKeyStore(table).get(credentials.key_id) == record
+    # Check the actual SDK client without sending a request outside Moto.
+    config = store.table.meta.client.meta.config
+    assert config.region_name == "ca-central-1"
+    assert config.connect_timeout == 2 and config.read_timeout == 3
+    assert config.retries["total_max_attempts"] == 1
 
 
 @pytest.mark.parametrize("operation", ["create", "get", "revoke"])

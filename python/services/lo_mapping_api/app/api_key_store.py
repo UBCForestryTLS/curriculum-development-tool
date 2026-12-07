@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import boto3
+from botocore.config import Config
 
 from app.api_keys import ApiKeyCredentials, hash_api_key_secret
 from app.config import get_settings
@@ -13,9 +14,16 @@ class ApiKeyStore:
         if table is None:
             settings = get_settings()
             # Boto3 uses the local AWS login or Lambda's role to access the table.
-            table = boto3.resource("dynamodb", region_name=settings.aws_region).Table(
-                settings.dynamodb_table_name
-            )
+            table = boto3.resource(
+                "dynamodb",
+                region_name=settings.aws_region,
+                # Keep the key lookup short too. Laravel handles retrying temporary failures.
+                config=Config(
+                    connect_timeout=2,
+                    read_timeout=3,
+                    retries={"mode": "standard", "total_max_attempts": 1},
+                ),
+            ).Table(settings.dynamodb_table_name)
         self.table = table
 
     @staticmethod
