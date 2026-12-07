@@ -45,7 +45,7 @@ def _is_retryable_aws_error(error: Exception) -> bool:
 def service_unavailable(error: Exception, *, message: str) -> HTTPException:
     """Return a safe service error with an action Laravel can use for bounded retries."""
     # Keep AWS messages out of the response. Laravel should use action, not parse the message.
-    # This only describes what to do; the future worker will handle retry limits and delays.
+    # This only describes what to do; Laravel's worker handles retry limits and delays.
     action = "retry" if _is_retryable_aws_error(error) else "stop"
     return HTTPException(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

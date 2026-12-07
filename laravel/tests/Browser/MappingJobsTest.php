@@ -65,7 +65,7 @@ function finishMappingBrowserJob(MappingJob $job, ?int $failedPloId = null): voi
         'status' => 'importing', 'processed_pairs' => $job->total_pairs - $errors,
         'mapped_pairs' => $job->total_pairs - $errors, 'errored_pairs' => $errors,
     ]);
-    app(MappingJobSuggestionApplier::class)->apply($job);
+    app(MappingJobSuggestionApplier::class)->saveSuggestions($job);
     $job->update(['status' => $errors === 0 ? 'completed' : 'failed']);
 }
 

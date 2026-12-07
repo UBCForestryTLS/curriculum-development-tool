@@ -56,7 +56,12 @@ class MappingJobResultImporterTest extends TestCase
             ->push($this->page([], 'next-page'))
             ->push($this->page([$noMatch, $error], status: 'failed'));
 
-        $this->assertSame(3, $this->importer->importAvailableResults($this->job));
+        $firstPage = $this->importer->importPage($this->job);
+        $this->assertSame(['imported_count' => 1, 'next_cursor' => 'opaque+/='], $firstPage);
+        $emptyPage = $this->importer->importPage($this->job, $firstPage['next_cursor']);
+        $this->assertSame(['imported_count' => 0, 'next_cursor' => 'next-page'], $emptyPage);
+        $lastPage = $this->importer->importPage($this->job, $emptyPage['next_cursor']);
+        $this->assertSame(['imported_count' => 2, 'next_cursor' => null], $lastPage);
         $this->assertSame([$mapped, $noMatch, $error], $this->job->results()->orderBy('plo_id')->get(array_keys($mapped))->toArray());
         // Importing outcomes doesn't decide the job's final status or change its progress counts.
         $this->assertSame('in_progress', $this->job->fresh()->status);
@@ -75,21 +80,20 @@ class MappingJobResultImporterTest extends TestCase
         $mapped = $this->pairResult();
         $newResult = $this->pairResult(['plo_id' => 22]);
         $changedResult = $this->pairResult(['explanation' => 'Changed on a repeated read.']);
-        Http::fakeSequence()->push($this->page([$mapped], 'next-page'))->push($this->page([]))
+        Http::fakeSequence()->push($this->page([$mapped]))
             ->push($this->page([$mapped, $newResult]))->push($this->page([$changedResult, $newResult]));
 
-        $this->assertSame(1, $this->importer->importAvailableResults($this->job));
+        $this->assertSame(1, $this->importer->importPage($this->job)['imported_count']);
         $savedId = $this->job->results()->sole()->id;
         // The next read starts over and finds a newly finished pair. The third read adds nothing.
-        $this->assertSame(1, $this->importer->importAvailableResults($this->job));
-        $this->assertSame(0, $this->importer->importAvailableResults($this->job));
+        $this->assertSame(1, $this->importer->importPage($this->job)['imported_count']);
+        $this->assertSame(0, $this->importer->importPage($this->job)['imported_count']);
         $this->assertSame(2, $this->job->results()->count());
         $this->assertSame($savedId, $this->job->results()->where('plo_id', 21)->sole()->id);
         $this->assertSame($mapped['explanation'], $this->job->results()->where('plo_id', 21)->sole()->explanation);
         $this->assertSame('in_progress', $this->job->fresh()->status);
         Http::assertSentInOrder([
             fn ($request) => !isset($request['cursor']),
-            fn ($request) => $request['cursor'] === 'next-page',
             fn ($request) => !isset($request['cursor']),
             fn ($request) => !isset($request['cursor']),
         ]);
@@ -103,7 +107,7 @@ class MappingJobResultImporterTest extends TestCase
         Http::fakeSequence()->push($page);
 
         try {
-            $this->importer->importAvailableResults($this->job);
+            $this->importer->importPage($this->job);
             $this->fail('Expected the invalid response to be rejected.');
         } catch (MappingApiException $exception) {
             $this->assertSame('stop', $exception->action);
@@ -143,8 +147,9 @@ class MappingJobResultImporterTest extends TestCase
             ->push(['detail' => ['action' => 'retry']], 503)
             ->push($this->page([$mapped, $newResult]));
 
+        $firstPage = $this->importer->importPage($this->job);
         try {
-            $this->importer->importAvailableResults($this->job);
+            $this->importer->importPage($this->job, $firstPage['next_cursor']);
             $this->fail('Expected the API failure to reach the caller.');
         } catch (MappingApiException $exception) {
             $this->assertSame('retry', $exception->action);
@@ -152,7 +157,7 @@ class MappingJobResultImporterTest extends TestCase
             Http::assertSentCount(2);
         }
         // The importer doesn't retry itself. A later call keeps the first page and adds only the missing pair.
-        $this->assertSame(1, $this->importer->importAvailableResults($this->job));
+        $this->assertSame(1, $this->importer->importPage($this->job, $firstPage['next_cursor'])['imported_count']);
         $this->assertSame(2, $this->job->results()->count());
         Http::assertSentCount(3);
     }
@@ -163,8 +168,12 @@ class MappingJobResultImporterTest extends TestCase
         Http::fakeSequence()->push($this->page([$this->pairResult()], 'first-cursor'))
             ->push($this->page([], 'second-cursor'))->push($this->page([], 'first-cursor'));
 
+        $firstPage = $this->importer->importPage($this->job);
+        $seenCursors = [hash('sha256', $firstPage['next_cursor']) => true];
+        $secondPage = $this->importer->importPage($this->job, $firstPage['next_cursor'], $seenCursors);
+        $seenCursors[hash('sha256', $secondPage['next_cursor'])] = true;
         try {
-            $this->importer->importAvailableResults($this->job);
+            $this->importer->importPage($this->job, $secondPage['next_cursor'], $seenCursors);
             $this->fail('Expected the repeated cursor to stop the import.');
         } catch (MappingApiException $exception) {
             $this->assertSame('stop', $exception->action);
@@ -194,7 +203,7 @@ class MappingJobResultImporterTest extends TestCase
         Http::fakeSequence()->push($page);
 
         try {
-            $this->importer->importAvailableResults($this->job);
+            $this->importer->importPage($this->job);
             $this->fail('Expected the extra pair to be rejected.');
         } catch (MappingApiException $exception) {
             $this->assertSame('Mapping API returned a pair outside this retry.', $exception->getMessage());

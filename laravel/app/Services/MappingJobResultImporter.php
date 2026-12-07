@@ -10,31 +10,7 @@ class MappingJobResultImporter
 {
     public function __construct(private readonly MappingApiClient $client) {}
 
-    /** Save available pair outcomes and return how many were newly added, without changing job status. */
-    public function importAvailableResults(MappingJob $job): int
-    {
-        // Start from the beginning each time. Pairs skipped earlier may have finished since our last read.
-        $cursor = null;
-        $seenCursors = [];
-        $importedCount = 0;
-
-        do {
-            $page = $this->importPage($job, $cursor, $seenCursors);
-            $importedCount += $page['imported_count'];
-            $nextCursor = $page['next_cursor'];
-
-            // Keep earlier pages if a later request fails. An empty page can still have more pages after it.
-            $cursor = $nextCursor;
-            if ($cursor !== null) {
-                $seenCursors[hash('sha256', $cursor)] = true;
-            }
-        } while ($cursor !== null);
-
-        // Reaching the last page only finishes this read. The worker will decide when the job is complete.
-        return $importedCount;
-    }
-
-    /** Save one page and return its new row count and cursor, so a worker can continue later. */
+    /** Save one page and return its new row count and cursor so the worker can continue later. */
     public function importPage(MappingJob $job, ?string $cursor = null, array $seenCursors = []): array
     {
         $page = $this->client->getResultsPage($job->job_id, $cursor);

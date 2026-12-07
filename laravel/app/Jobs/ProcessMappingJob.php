@@ -167,11 +167,11 @@ class ProcessMappingJob implements ShouldQueue
             || $job->results()->where('processed', false)->count() !== $job->errored_pairs) {
             throw new MappingApiException('Mapping results do not match the finished job counts.', 'retry');
         }
-        // Save suggestions and final status together. If applying fails (including changed inputs),
+        // Save suggestions and final status together. If saving fails (including changed inputs),
         // roll back this step and let failed() stop the job. Already imported results stay saved.
         DB::transaction(function () use ($job, $suggestionApplier) {
-            $suggestionApplier->apply($job);
-            // Pair errors still allow successful pairs to be applied, but the job remains failed.
+            $suggestionApplier->saveSuggestions($job);
+            // Pair errors still allow successful suggestions to be saved, but the job remains failed.
             $job->update(['status' => $job->errored_pairs > 0 ? 'failed' : 'completed']);
         });
 

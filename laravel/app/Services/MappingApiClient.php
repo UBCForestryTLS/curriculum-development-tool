@@ -61,7 +61,7 @@ class MappingApiClient
             throw new MappingApiException('Mapping API timeouts must be greater than zero.');
         }
 
-        // Credentials go in headers - allow plain HTTP only for a local development server 
+        // Credentials go in headers - allow plain HTTP only for a local development server.
         $url = parse_url($baseUrl);
         $localHttp = ($url['scheme'] ?? '') === 'http'
             && in_array($url['host'] ?? '', ['localhost', '127.0.0.1', '[::1]'], true);
@@ -72,7 +72,7 @@ class MappingApiClient
         }
 
         try {
-    //send once. The worker will own retry limits and check progress after an uncertain response
+            // Send once. The worker handles retry limits and checks progress after an uncertain response.
             $response = Http::baseUrl(rtrim($baseUrl, '/'))
                 ->acceptJson()
                 ->asJson()
@@ -103,8 +103,8 @@ class MappingApiClient
              *   or permission problems), 404 (not found), 422 (invalid inputs), and a 409 without
              *   wait (for example, a conflicting job ID). These need attention before resending.
              *
-             * The worker will enforce limits and delays for retry/wait. A timeout doesn't prove
-             * processing stopped, so it should check saved progress before sending another batch.
+             * The worker enforces limits and delays for retry/wait. A timeout doesn't prove
+             * processing stopped, so it checks saved progress before sending another batch.
              */
             $status = $response->status();
             $apiAction = data_get($data, 'detail.action');

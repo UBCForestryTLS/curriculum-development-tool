@@ -43,7 +43,7 @@ class BedrockClient:
             ],
             # Use temperature 0 for more consistent mapping answers; keep the same output limit.
             inferenceConfig={"maxTokens": 1500, "temperature": 0},
-            
+
         )
 
         #see https://docs.aws.amazon.com/bedrock/latest/userguide/response-structure.html for the response structure

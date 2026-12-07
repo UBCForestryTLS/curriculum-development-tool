@@ -81,7 +81,7 @@ class MappingJobSuggestionApplierTest extends TestCase
 
         // Reapplying should keep the same levels, without duplicates or changes to manual mappings.
         for ($attempt = 0; $attempt < 2; $attempt++) {
-            $this->assertSame(2, app(MappingJobSuggestionApplier::class)->apply($this->job));
+            $this->assertSame(2, app(MappingJobSuggestionApplier::class)->saveSuggestions($this->job));
             $this->assertSame($this->levelIds, $this->suggestedLevels($this->ploIds[0]));
             $this->assertSame([0], $this->suggestedLevels($this->ploIds[1]));
             $this->assertSame([$this->levelIds[1]], $this->suggestedLevels($this->ploIds[2]));
@@ -114,7 +114,7 @@ class MappingJobSuggestionApplierTest extends TestCase
         $before = DB::table('outcome_map_ai_suggestions')->orderBy('pl_outcome_id')->get()->toArray();
 
         try {
-            app(MappingJobSuggestionApplier::class)->apply($this->job);
+            app(MappingJobSuggestionApplier::class)->saveSuggestions($this->job);
             $this->fail('Expected incomplete or stale results to be rejected.');
         } catch (DomainException) {
             $this->assertEquals($before, DB::table('outcome_map_ai_suggestions')->orderBy('pl_outcome_id')->get()->toArray());
@@ -141,7 +141,7 @@ class MappingJobSuggestionApplierTest extends TestCase
         $before = DB::table('outcome_map_ai_suggestions')->orderBy('pl_outcome_id')->get()->toArray();
 
         try {
-            app(MappingJobSuggestionApplier::class)->apply($this->job);
+            app(MappingJobSuggestionApplier::class)->saveSuggestions($this->job);
             $this->fail('Expected the unrequested level to be rejected.');
         } catch (DomainException $exception) {
             $this->assertSame($message, $exception->getMessage());
@@ -153,7 +153,7 @@ class MappingJobSuggestionApplierTest extends TestCase
     {
         MappingScale::where('map_scale_id', 0)->orWhere('abbreviation', 'N/A')->delete();
 
-        $this->assertSame(2, app(MappingJobSuggestionApplier::class)->apply($this->job));
+        $this->assertSame(2, app(MappingJobSuggestionApplier::class)->saveSuggestions($this->job));
         $this->assertSame([], $this->suggestedLevels($this->ploIds[1]));
     }
 
@@ -163,7 +163,7 @@ class MappingJobSuggestionApplierTest extends TestCase
         $this->program->mappingScaleLevels()->updateExistingPivot($this->levelIds[0], ['position' => 3]);
         $this->course->learningOutcomes()->create(['l_outcome' => 'A new outcome outside this job.']);
 
-        $this->assertSame(2, app(MappingJobSuggestionApplier::class)->apply($this->job));
+        $this->assertSame(2, app(MappingJobSuggestionApplier::class)->saveSuggestions($this->job));
         $this->assertSame($this->levelIds, $this->suggestedLevels($this->ploIds[0]));
     }
 
@@ -172,7 +172,7 @@ class MappingJobSuggestionApplierTest extends TestCase
         $this->program->courses()->detach($this->course->course_id);
 
         $this->expectException(ModelNotFoundException::class);
-        app(MappingJobSuggestionApplier::class)->apply($this->job);
+        app(MappingJobSuggestionApplier::class)->saveSuggestions($this->job);
     }
 
     private function suggestedLevels(int $ploId): array

@@ -1,6 +1,6 @@
 <?php
 
-//small service to apply the results of a completed mapping job to the AI suggestions table
+// Save completed mapping results as AI suggestions. Accepting them as manual mappings is a separate step.
 
 namespace App\Services;
 
@@ -12,8 +12,8 @@ use Illuminate\Support\Facades\DB;
 
 class MappingJobSuggestionApplier
 {
-    /** Apply fully imported outcomes to AI suggestions and return the number of successful pairs applied. */
-    public function apply(MappingJob $job): int
+    /** Save fully imported outcomes as AI suggestions and return the number of successful pairs saved. */
+    public function saveSuggestions(MappingJob $job): int
     {
         return DB::transaction(function () use ($job) {
             // Use the same course/program lock as job creation. The course must still belong to this program.

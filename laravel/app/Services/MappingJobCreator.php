@@ -116,7 +116,7 @@ class MappingJobCreator
                 'total_plos' => count($inputs['program_learning_outcomes']),
                 'total_pairs' => $failedPairs->count(),
             ])->refresh();
-        }); 
+        });
     }
 
     /** Read current outcomes and levels into the Python API's request format and reject unusable inputs. */
