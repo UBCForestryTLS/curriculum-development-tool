@@ -48,6 +48,19 @@ class MappingJobControllerTest extends TestCase
         $this->url = route('mapping-jobs.store', ['course' => $this->course->course_id, 'program' => $this->program->program_id]);
     }
 
+    #[TestWith(['/api/microservices/lo-mapping/ai-suggestions/store'])]
+    #[TestWith(['/courseWizard/1/1/aiSuggestion'])]
+    #[TestWith(['/courseWizard/1/1/generate-ai-suggestions'])]
+    #[TestWith(['/courseWizard/1/1/check-ai-results'])]
+    #[TestWith(['/courseWizard/1/1/check-in-flight'])]
+    public function test_legacy_mapping_routes_are_unavailable(string $path): void
+    {
+        // These old routes bypass the new job flow, so they should stay unavailable even after login.
+        $this->postJson($path)->assertNotFound();
+        $this->actingAs($this->user)->postJson($path)->assertNotFound();
+        Http::assertNothingSent();
+    }
+
     #[TestWith([1, null])]
     #[TestWith([2, null])]
     #[TestWith([null, 'administrator'])]

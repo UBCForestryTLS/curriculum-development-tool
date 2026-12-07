@@ -58,7 +58,7 @@ Run `python -m pytest` from `lo_mapping_api/` for the automated tests. These use
 
 ## Legacy SageMaker service
 
-The remaining sections describe `python/services/lo_mapping_service`, which is still in the repository. Its S3, SageMaker and callback setup is separate from the Bedrock API above.
+The remaining sections describe `python/services/lo_mapping_service`, which is kept for reference. Its Laravel routes and callback are now disabled, so the legacy `ai-suggestions-e2e` tests no longer apply to this workflow. Use the Bedrock API above and the mapping-job tests in [Setup](./Setup.md#running-tests).
 
 ## Overview
 
