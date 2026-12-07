@@ -58,22 +58,32 @@ class ProcessMappingJobTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_each_execution_runs_one_batch_or_imports_one_page_until_complete(): void
+    public function test_partial_imports_resume_between_batches_and_finish_with_a_full_read(): void
     {
         $job = $this->createMappingJob();
+        // Three pairs let us check two partial reads before the final pass.
+        $thirdPlo = $job->program->programLearningOutcomes()->create(['pl_outcome' => 'Assess research methods.']);
+        $inputs = $job->input_snapshot;
+        $inputs['program_learning_outcomes'][] = $thirdPlo->only(['pl_outcome_id', 'pl_outcome']);
+        $job->update(['total_plos' => 3, 'total_pairs' => 3, 'input_snapshot' => $inputs]);
         $mapped = $this->pairResult();
         $noMatch = $this->pairResult(['plo_id' => $this->ploIds[1], 'mapping_scales' => [], 'explanation' => 'No match.']);
+        $thirdResult = $this->pairResult(['plo_id' => $thirdPlo->pl_outcome_id]);
         Http::fakeSequence()
             ->push($this->jobSummary($job, 'pending'))
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1)
                 + ['results' => [$mapped], 'next_cursor' => 'later-pairs'])
-            ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1)
-                + ['results' => [], 'next_cursor' => null])
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
-            ->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1))
-            ->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1)
-                + ['results' => [$mapped, $noMatch], 'next_cursor' => null]);
+            ->push($this->jobSummary($job, 'in_progress', processed: 2, mapped: 2))
+            ->push($this->jobSummary($job, 'in_progress', processed: 2, mapped: 2)
+                + ['results' => [], 'next_cursor' => 'last-pairs'])
+            ->push($this->jobSummary($job, 'in_progress', processed: 2, mapped: 2))
+            ->push($this->jobSummary($job, 'completed', processed: 3, mapped: 2))
+            ->push($this->jobSummary($job, 'completed', processed: 3, mapped: 2)
+                + ['results' => [$mapped], 'next_cursor' => 'later-pairs'])
+            ->push($this->jobSummary($job, 'completed', processed: 3, mapped: 2)
+                + ['results' => [$noMatch, $thirdResult], 'next_cursor' => null]);
 
         ProcessMappingJob::dispatch($job->job_id);
         $this->runWorker();
@@ -84,7 +94,7 @@ class ProcessMappingJobTest extends TestCase
         $this->assertSame(1, DB::table('jobs')->where('queue', 'mapping')->count());
         Http::assertSentCount(2);
 
-        // Save partial results now, but leave the next page for a separate queue execution.
+        // Save one page, then run another batch before continuing from its cursor.
         $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame(1, $job->results()->count());
@@ -95,16 +105,27 @@ class ProcessMappingJobTest extends TestCase
         $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame('in_progress', $job->fresh()->status);
-        Http::assertSentCount(4);
+        $this->assertSame(2, $job->fresh()->processed_pairs);
+        Http::assertSentCount(5);
+
+        // An empty page with a cursor should also give way to the next batch.
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+        $this->assertSame(1, $job->results()->count());
+        Http::assertSentCount(6);
 
         $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertDatabaseHas('mapping_jobs', [
             'job_id' => $job->job_id, 'status' => 'importing',
-            'processed_pairs' => 2, 'mapped_pairs' => 1, 'errored_pairs' => 0,
+            'processed_pairs' => 3, 'mapped_pairs' => 2, 'errored_pairs' => 0,
         ]);
         $this->assertDatabaseMissing('outcome_map_ai_suggestions', ['l_outcome_id' => $this->cloId]);
         // AWS has finished, but Laravel must make a fresh pass before marking its job complete.
+        $this->advanceToNextAttempt(1);
+        $this->runWorker();
+        $this->assertSame('importing', $job->fresh()->status);
+        $this->assertDatabaseMissing('outcome_map_ai_suggestions', ['l_outcome_id' => $this->cloId]);
         $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame('completed', $job->fresh()->status);
@@ -112,7 +133,7 @@ class ProcessMappingJobTest extends TestCase
             'l_outcome_id' => $this->cloId, 'pl_outcome_id' => $this->ploIds[0], 'map_scale_id' => $this->levelId,
         ]);
         $this->assertDatabaseMissing('outcome_maps', ['l_outcome_id' => $this->cloId]);
-        $this->assertSame(2, $job->results()->count());
+        $this->assertSame(3, $job->results()->count());
         $this->assertSame($savedId, $job->results()->where('plo_id', $this->ploIds[0])->sole()->id);
         $this->assertSame([], $job->results()->where('plo_id', $this->ploIds[1])->sole()->mapping_scales);
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
@@ -122,12 +143,15 @@ class ProcessMappingJobTest extends TestCase
                 && $request->data() === $job->input_snapshot,
             fn ($request) => $request->method() === 'POST' && $request->url() === $url.'/run',
             fn ($request) => $request->method() === 'GET' && $request->url() === $url.'/results?limit=50',
+            fn ($request) => $request->method() === 'GET' && $request->url() === $url,
+            fn ($request) => $request->method() === 'POST' && $request->url() === $url.'/run',
             fn ($request) => $request->method() === 'GET' && $request['cursor'] === 'later-pairs',
             fn ($request) => $request->method() === 'GET' && $request->url() === $url,
             fn ($request) => $request->method() === 'POST' && $request->url() === $url.'/run',
             fn ($request) => $request->method() === 'GET' && $request->url() === $url.'/results?limit=50',
+            fn ($request) => $request->method() === 'GET' && $request['cursor'] === 'later-pairs',
         ]);
-        Http::assertSentCount(7);
+        Http::assertSentCount(10);
     }
 
     #[TestWith(['completed', 2, 0])]

@@ -66,7 +66,11 @@ class ProcessMappingJob implements ShouldQueue
                 }
 
                 $this->processBatch($job, $client);
-                // Read available outcomes between batches. Once AWS finishes, this starts a fresh final pass.
+                // Once AWS finishes, start a fresh read so pairs skipped earlier are picked up too.
+                if ($job->status === 'importing') {
+                    $this->resultsCursor = null;
+                    $this->seenResultsCursors = [];
+                }
                 $this->importResults = true;
 
                 return 1;
@@ -139,15 +143,19 @@ class ProcessMappingJob implements ShouldQueue
             // Carry the cursor across executions, including empty pages. Hashes let us catch cursor cycles
             // without putting another full copy of every cursor in the queued payload.
             $this->seenResultsCursors[hash('sha256', $this->resultsCursor)] = true;
+        } else {
+            $this->seenResultsCursors = [];
+        }
+
+        if ($job->status !== 'importing') {
+            // Only read one page between batches. Keep the cursor for the next read instead
+            // of delaying the remaining mapping work while we go through every page.
+            $this->importResults = false;
 
             return true;
         }
-
-        // Every new pass starts over. A pair skipped on an earlier page may have finished since then.
-        $this->seenResultsCursors = [];
-        if ($job->status !== 'importing') {
-            $this->importResults = false;
-
+        if ($this->resultsCursor !== null) {
+            // Processing is finished, so continue the final read one page per execution.
             return true;
         }
 
