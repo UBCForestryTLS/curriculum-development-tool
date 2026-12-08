@@ -56,6 +56,20 @@ All `/jobs` routes require `X-API-Key-ID` and `X-API-Key-Secret`. Laravel's API 
 
 Run `python -m pytest` from `lo_mapping_api/` for the automated tests. These use simulated AWS responses. Laravel test commands are in [Setup](./Setup.md#running-tests).
 
+### Job retention
+
+When every pair has a result or error, the API records `completed_at` and an `expires_at` timestamp (Unix seconds). Finished jobs stay through the next full calendar month: any job finished in December expires on February 1 at midnight UTC. Reading or repeating a request does not extend this date. Expired jobs return `410 Gone` until deleted, then `404 Not Found`. Laravel's saved results and suggestions are unaffected.
+
+Cleanup is a separate administrative command, run from `lo_mapping_api/` with an authorized AWS login:
+
+```bash
+python -m app.cleanup_expired_jobs --max-jobs 10 --pair-limit 100
+```
+
+Each run visits up to 10 expired jobs and deletes up to 100 pairs per job. It scans the table for expired summaries, so reads are not limited to those 10 jobs. Run again to finish larger jobs or continue after a failure; each summary is deleted only after its pairs. Active jobs, API keys and older records without expiry dates are left alone. Do not enable DynamoDB TTL on `expires_at`: it is only on the summary, and deleting that first would leave orphaned pairs.
+
+Nothing schedules this command automatically. Scheduling cleanup and supporting Laravel retries after the AWS source expires are still pending; finish that integration before enabling retention cleanup in a deployed environment.
+
 ## Legacy SageMaker service
 
 The remaining sections describe `python/services/lo_mapping_service`, which is kept for reference. Its Laravel routes and callback are now disabled, so the legacy `ai-suggestions-e2e` tests no longer apply to this workflow. Use the Bedrock API above and the mapping-job tests in [Setup](./Setup.md#running-tests).
