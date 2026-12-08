@@ -89,6 +89,9 @@ class MappingJobResponse(BaseModel):
     errored_pairs: int
     status: Literal["pending", "in_progress", "failed", "completed"]
     created_at: datetime
+    # Active jobs have no expiry. Older records may also lack these fields.
+    completed_at: datetime | None = None
+    expires_at: int | None = None
     pairs_ready: bool
 
 

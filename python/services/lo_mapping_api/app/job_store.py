@@ -27,6 +27,10 @@ class MappingJobRetryError(ValueError):
     """The source job is not ready for a failed-pair retry, or the new ID is invalid."""
 
 
+class MappingJobExpiredError(ValueError):
+    """The job's retention period has ended, even if cleanup has not removed it yet."""
+
+
 class InvalidResultsCursorError(ValueError):
     """The results cursor is malformed or belongs to a different job."""
 
@@ -196,9 +200,86 @@ class MappingJobStore:
                 continue
 
     def get(self, job_id: UUID | str) -> dict[str, object] | None:
-        """Read the latest job summary and progress, or None if the job does not exist."""
+        """Read a job, return None if missing, or reject it if its retention period has ended."""
         response = self.table.get_item(Key=self._key(job_id), ConsistentRead=True)
-        return response.get("Item")
+        job = response.get("Item")
+        if job and self._is_expired(job):
+            # Cleanup can run later. Don't let an expired job be read, run or reused until then.
+            raise MappingJobExpiredError("Mapping job has expired. Start a new job.")
+        return job
+
+    @staticmethod
+    def _is_expired(job: dict[str, object]) -> bool:
+        return (
+            job["status"] in ("completed", "failed")
+            and job.get("expires_at") is not None
+            and job["expires_at"] <= int(time())
+        )
+
+    def cleanup_expired_jobs(self, *, max_jobs: int = 10, pair_limit: int = 100) -> dict[str, int]:
+        """Remove a limited number of expired jobs and pairs, outside the API request path."""
+        if type(max_jobs) is not int or not 1 <= max_jobs <= 100:
+            raise ValueError("Job limit must be an integer between 1 and 100.")
+        if type(pair_limit) is not int or not 1 <= pair_limit <= 100:
+            raise ValueError("Pair limit must be an integer between 1 and 100.")
+
+        # There is no expiry index. This administrative scan finds job summaries only;
+        # it may read the whole table, but each run limits how many jobs and pairs it removes.
+        pages = self.table.meta.client.get_paginator("scan").paginate(
+            TableName=self.table.name,
+            FilterExpression=Attr("pk").begins_with("JOB#") & Attr("sk").eq("METADATA")
+            & Attr("status").is_in(["completed", "failed"]) & Attr("expires_at").lte(int(time())),
+            ProjectionExpression="job_id",
+            ConsistentRead=True,
+            PaginationConfig={"PageSize": 100, "MaxItems": max_jobs},
+        )
+        totals = {"deleted_jobs": 0, "deleted_pairs": 0, "unfinished_jobs": 0}
+        for page in pages:
+            for item in page["Items"]:
+                key = self._key(item["job_id"])
+                # Read directly here because normal get() deliberately rejects expired jobs.
+                job = self.table.get_item(Key=key, ConsistentRead=True).get("Item")
+                if not job or not self._is_expired(job):
+                    continue
+                deleted_pairs, finished = self._delete_expired_pairs(job, pair_limit)
+                totals["deleted_pairs"] += deleted_pairs
+                totals["deleted_jobs" if finished else "unfinished_jobs"] += 1
+        return totals
+
+    def _delete_expired_pairs(self, job: dict[str, object], limit: int) -> tuple[int, bool]:
+        """Delete one page of pairs, keeping the summary until all its pairs are gone."""
+        key = self._key(job["job_id"])
+        page = self.table.query(
+            KeyConditionExpression=Key("pk").eq(key["pk"]) & Key("sk").begins_with("LO_PAIR#"),
+            ProjectionExpression="pk, sk",
+            ConsistentRead=True,
+            Limit=limit,
+        )
+        condition = (
+            Attr("status").is_in(["completed", "failed"])
+            & Attr("expires_at").eq(job["expires_at"]) & Attr("input_hash").eq(job["input_hash"])
+        )
+        expression = ConditionExpressionBuilder().build_expression(condition)
+        for pair in page["Items"]:
+            # Check the summary and delete the pair together. A stale cleanup must not delete
+            # new data if another cleanup finished and the same job ID was later reused.
+            self.table.meta.client.transact_write_items(TransactItems=[
+                {"ConditionCheck": {
+                    "TableName": self.table.name,
+                    "Key": key,
+                    "ConditionExpression": expression.condition_expression,
+                    "ExpressionAttributeNames": expression.attribute_name_placeholders,
+                    "ExpressionAttributeValues": expression.attribute_value_placeholders,
+                }},
+                {"Delete": {"TableName": self.table.name, "Key": pair}},
+            ])
+
+        if page.get("LastEvaluatedKey"):
+            # The next cleanup starts with the remaining pairs, so no cleanup cursor needs saving.
+            return len(page["Items"]), False
+        # Delete the summary last. If cleanup fails halfway, it remains available to find next time.
+        self.table.delete_item(Key=key, ConditionExpression=condition)
+        return len(page["Items"]), True
 
     def acquire_batch_lock(self, job_id: UUID | str) -> str:
         """Claim an available job lock and return this batch's unique ownership token."""
@@ -370,12 +451,26 @@ class MappingJobStore:
         final_status = "completed"
         if job["errored_pairs"]:
             final_status = "failed"
+        completed_at = datetime.fromtimestamp(time(), UTC)
+        # Keep the job through the next full calendar month. A December finish expires February 1.
+        # Use UTC month boundaries, and only set these dates once when the job first finishes.
+        expiry_month = completed_at.month + 2
+        expires_at = datetime(
+            completed_at.year + (expiry_month - 1) // 12,
+            (expiry_month - 1) % 12 + 1,
+            1,
+            tzinfo=UTC,
+        )
         try:
             response = self.table.update_item(
                 Key=self._key(job_id),
-                UpdateExpression="SET #status = :status",
+                UpdateExpression="SET #status = :status, completed_at = :completed, expires_at = :expires",
                 ExpressionAttributeNames={"#status": "status"},
-                ExpressionAttributeValues={":status": final_status},
+                ExpressionAttributeValues={
+                    ":status": final_status,
+                    ":completed": completed_at.isoformat(),
+                    ":expires": int(expires_at.timestamp()),
+                },
                 # Recheck the progress we read before marking the job finished.
                 ConditionExpression=Attr("pairs_ready").eq(True)
                 & Attr("input_hash").eq(job["input_hash"])
