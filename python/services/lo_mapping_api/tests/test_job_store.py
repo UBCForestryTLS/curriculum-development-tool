@@ -6,10 +6,11 @@ import pytest
 from botocore.config import Config
 from botocore.exceptions import ClientError, EndpointConnectionError
 
+from app import cleanup_expired_jobs
 from app.api_key_store import ApiKeyStore
 from app.api_keys import generate_api_key
 from app.job_models import MappingJobRequest
-from app.job_store import MappingJobConflictError, MappingJobLockError, MappingJobStore
+from app.job_store import MappingJobConflictError, MappingJobExpiredError, MappingJobLockError, MappingJobStore
 
 
 @pytest.fixture
@@ -47,6 +48,146 @@ def finished_job(store, job_request):
             levels = [] if pair["plo_id"] == 36 else [3]
             store.save_pair_result(job_request.job_id, *ids, mapping_scale_ids=levels, explanation="Saved result.")
     return store.finish_if_complete(job_request.job_id)
+
+
+@pytest.mark.parametrize(("finished_on", "expires_on", "with_error"), [
+    ("2026-12-08T12:00:00+00:00", "2027-02-01T00:00:00+00:00", False),
+    ("2026-12-31T23:59:59+00:00", "2027-02-01T00:00:00+00:00", True),
+    ("2028-02-29T23:59:59+00:00", "2028-04-01T00:00:00+00:00", False),
+])
+def test_finished_jobs_expire_after_the_following_calendar_month(
+    store, table, job_request, finished_on, expires_on, with_error
+):
+    completed_at = datetime.fromisoformat(finished_on)
+    expiry = int(datetime.fromisoformat(expires_on).timestamp())
+    with patch("app.job_store.time", return_value=completed_at.timestamp()) as clock:
+        created = store.create(job_request)
+        assert "completed_at" not in created and "expires_at" not in created
+        for pair in store.get_pairs(job_request.job_id):
+            if with_error:
+                store.save_pair_error(job_request.job_id, pair["clo_id"], pair["plo_id"], error="Invalid reply.")
+            else:
+                store.save_pair_result(
+                    job_request.job_id, pair["clo_id"], pair["plo_id"],
+                    mapping_scale_ids=[], explanation="No match.",
+                )
+        assert "expires_at" not in store.get(job_request.job_id)
+        finished = store.finish_if_complete(job_request.job_id)
+        assert finished["status"] == ("failed" if with_error else "completed")
+        assert finished["completed_at"] == completed_at.isoformat()
+        assert finished["expires_at"] == expiry
+
+        # Reading, repeating creation and finishing again must not extend the retention period.
+        clock.return_value = expiry - 1
+        assert store.get(job_request.job_id) == finished
+        assert store.create(job_request) == finished
+        assert store.finish_if_complete(job_request.job_id) == finished
+        clock.return_value = expiry
+        with pytest.raises(MappingJobExpiredError):
+            store.get(job_request.job_id)
+        with pytest.raises(MappingJobExpiredError):
+            store.create(job_request)
+        # Expiry blocks access immediately; the records stay stored until cleanup runs.
+        assert table.get_item(Key={"pk": finished["pk"], "sk": "METADATA"})["Item"] == finished
+
+
+def test_cleanup_keeps_active_unexpired_and_older_jobs_and_api_keys(store, table, finished_job, job_payload):
+    expiry = int(finished_job["expires_at"])
+    protected = []
+    for state in ("pending", "in_progress", "unexpired", "older"):
+        request = MappingJobRequest.model_validate({**job_payload, "job_id": str(uuid4())})
+        job = store.create(request)
+        job["status"] = state if state in ("pending", "in_progress") else "completed"
+        if state != "older":
+            # Even an active record with an expiry field must not be cleaned up.
+            job["expires_at"] = expiry + 1 if state == "unexpired" else expiry
+        table.put_item(Item=job)
+        protected.append((job, store.get_pairs(job["job_id"])))
+    key = generate_api_key()
+    credential = ApiKeyStore(table).create(key)
+
+    with patch("app.job_store.time", return_value=expiry):
+        assert store.cleanup_expired_jobs() == {"deleted_jobs": 1, "deleted_pairs": 6, "unfinished_jobs": 0}
+        assert store.get(finished_job["job_id"]) is None
+        assert store.get_pairs(finished_job["job_id"]) == []
+        for job, pairs in protected:
+            assert store.get(job["job_id"]) == job
+            assert store.get_pairs(job["job_id"]) == pairs
+        assert ApiKeyStore(table).get(key.key_id) == credential
+
+
+def test_cleanup_command_resumes_after_failure_and_respects_pair_limit(
+    store, table, finished_job, monkeypatch, capsys
+):
+    monkeypatch.setattr(cleanup_expired_jobs, "MappingJobStore", lambda: store)
+    original_write = table.meta.client.transact_write_items
+    writes = 0
+
+    def interrupt_cleanup(**kwargs):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise EndpointConnectionError(endpoint_url="https://private-request.invalid")
+        return original_write(**kwargs)
+
+    with patch("app.job_store.time", return_value=int(finished_job["expires_at"])):
+        with patch.object(table.meta.client, "transact_write_items", side_effect=interrupt_cleanup):
+            assert cleanup_expired_jobs.main([]) == 1
+        output = capsys.readouterr()
+        assert "Cleanup stopped" in output.err and "private-request" not in output.err
+        # One pair was deleted, but its summary stays so the next run can find the remaining five.
+        key = {"pk": finished_job["pk"], "sk": "METADATA"}
+        assert table.get_item(Key=key)["Item"] == finished_job
+        assert len(store.get_pairs(finished_job["job_id"])) == 5
+        assert cleanup_expired_jobs.main(["--max-jobs", "1", "--pair-limit", "2"]) == 0
+        assert "Jobs with pairs left: 1" in capsys.readouterr().out
+        assert len(store.get_pairs(finished_job["job_id"])) == 3
+        assert table.get_item(Key=key).get("Item") is not None
+        assert cleanup_expired_jobs.main([]) == 0
+        assert "Deleted jobs: 1 | Deleted pairs: 3" in capsys.readouterr().out
+        assert store.get(finished_job["job_id"]) is None
+        assert store.get_pairs(finished_job["job_id"]) == []
+
+
+def test_cleanup_limits_jobs_and_rechecks_expiry_before_deleting(store, table, finished_job):
+    other = {**finished_job, "job_id": str(uuid4())}
+    other["pk"] = f"JOB#{other['job_id']}"
+    table.put_item(Item=other)
+    original_write = table.meta.client.transact_write_items
+
+    def change_expiry_before_delete(**kwargs):
+        # A stale scan must not authorize deleting records whose retention has since changed.
+        table.update_item(
+            Key={"pk": finished_job["pk"], "sk": "METADATA"},
+            UpdateExpression="SET expires_at = :later",
+            ExpressionAttributeValues={":later": finished_job["expires_at"] + 86400},
+        )
+        return original_write(**kwargs)
+
+    with patch("app.job_store.time", return_value=int(finished_job["expires_at"])):
+        with patch.object(table.meta.client, "transact_write_items", side_effect=change_expiry_before_delete):
+            with pytest.raises(table.meta.client.exceptions.TransactionCanceledException):
+                store._delete_expired_pairs(finished_job, 100)
+        assert len(store.get_pairs(finished_job["job_id"])) == 6
+        table.put_item(Item=finished_job)
+        totals = store.cleanup_expired_jobs(max_jobs=1)
+        assert totals["deleted_jobs"] == 1
+        assert sum(
+            "Item" in table.get_item(Key={"pk": job["pk"], "sk": "METADATA"})
+            for job in (finished_job, other)
+        ) == 1
+        assert store.cleanup_expired_jobs()["deleted_jobs"] == 1
+
+
+@pytest.mark.parametrize("args", [["--max-jobs", "0"], ["--pair-limit", "101"]])
+def test_cleanup_rejects_invalid_limits_before_accessing_aws(monkeypatch, args):
+    def unexpected_store():
+        pytest.fail("Invalid arguments must not access AWS.")
+
+    monkeypatch.setattr(cleanup_expired_jobs, "MappingJobStore", unexpected_store)
+    with pytest.raises(SystemExit) as error:
+        cleanup_expired_jobs.main(args)
+    assert error.value.code == 2
 
 
 def test_retry_copies_only_failed_pairs_and_preserves_existing_results(store, finished_job):

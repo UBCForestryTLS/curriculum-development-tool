@@ -84,6 +84,8 @@ def test_create_and_get_return_public_job_information(client, table, job_payload
         "errored_pairs": 0,
         "status": "pending",
         "created_at": created["created_at"],
+        "completed_at": None,
+        "expires_at": None,
         "pairs_ready": True,
     }
     assert started <= datetime.fromisoformat(created["created_at"]) <= datetime.now(UTC)
@@ -93,6 +95,31 @@ def test_create_and_get_return_public_job_information(client, table, job_payload
 
     assert response.status_code == 200
     assert response.json() == created
+
+
+def test_expired_jobs_are_unavailable_on_every_route_before_cleanup(client, table, job_payload, monkeypatch):
+    store = MappingJobStore(table)
+    assert client.post("/jobs", json=job_payload).status_code == 200
+    for pair in store.get_pairs(job_payload["job_id"]):
+        store.save_pair_error(job_payload["job_id"], pair["clo_id"], pair["plo_id"], error="Invalid reply.")
+    finished = store.finish_if_complete(job_payload["job_id"])
+    job_url = f"/jobs/{job_payload['job_id']}"
+    assert client.get(job_url).json()["expires_at"] == finished["expires_at"]
+    monkeypatch.setattr("app.job_store.time", lambda: int(finished["expires_at"]))
+
+    # The records still exist. All routes must reject expiry, including attempts to recreate this ID.
+    responses = [
+        client.get(job_url),
+        client.get(f"{job_url}/results"),
+        client.post(f"{job_url}/run"),
+        client.post(f"{job_url}/retry", json={"job_id": str(uuid4())}),
+        client.post("/jobs", json=job_payload),
+    ]
+    for response in responses:
+        assert response.status_code == 410
+        assert response.json() == {"detail": "Mapping job has expired. Start a new job."}
+    assert table.get_item(Key={"pk": finished["pk"], "sk": "METADATA"})["Item"] == finished
+    assert len(store.get_pairs(job_payload["job_id"])) == 6
 
 
 def test_repeated_creation_keeps_existing_progress(client, table, job_payload):
@@ -299,7 +326,9 @@ def test_retry_rejects_invalid_inputs_before_accessing_storage(client, job_paylo
 
 
 @pytest.mark.parametrize("invalid_response", [False, True], ids=["mapped", "invalid-model-response"])
-def test_run_resumes_batches_and_keeps_finished_jobs_unchanged(client, job_payload, model_calls, invalid_response):
+def test_run_resumes_batches_and_keeps_finished_jobs_unchanged(client, job_payload, model_calls, invalid_response, monkeypatch):
+    finished_at = datetime(2026, 12, 8, tzinfo=UTC)
+    monkeypatch.setattr("app.job_store.time", lambda: finished_at.timestamp())
     created = client.post("/jobs", json=job_payload).json()
     path = f"/jobs/{job_payload['job_id']}/run"
     if invalid_response:
@@ -318,6 +347,11 @@ def test_run_resumes_batches_and_keeps_finished_jobs_unchanged(client, job_paylo
             "errored_pairs": count if invalid_response else 0,
             "status": expected_status,
         }
+        if count == 6:
+            expected.update(
+                completed_at="2026-12-08T00:00:00Z",
+                expires_at=int(datetime(2027, 2, 1, tzinfo=UTC).timestamp()),
+            )
         assert response.status_code == 200
         assert response.json() == expected
         assert client.get(f"/jobs/{job_payload['job_id']}").json() == expected
