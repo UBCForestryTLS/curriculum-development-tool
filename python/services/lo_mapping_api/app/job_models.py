@@ -67,10 +67,39 @@ class MappingJobRequest(_JobInput):
         return self
 
 
+class MappingRetryPair(_JobInput):
+    clo_id: PositiveId
+    plo_id: PositiveId
+
+
+class MappingJobRetryInputs(MappingJobRequest):
+    """Laravel's saved inputs and exact failed pairs, used if the AWS source has expired or disappeared."""
+
+    pairs: list[MappingRetryPair] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_retry_pairs(self) -> Self:
+        clo_ids = {clo.l_outcome_id for clo in self.course_learning_outcomes}
+        plo_ids = {plo.pl_outcome_id for plo in self.program_learning_outcomes}
+        pair_ids = {(pair.clo_id, pair.plo_id) for pair in self.pairs}
+        if len(pair_ids) != len(self.pairs):
+            raise ValueError("Retry pairs must be unique.")
+        if any(clo_id not in clo_ids or plo_id not in plo_ids for clo_id, plo_id in pair_ids):
+            raise ValueError("Retry pairs must refer to the supplied outcomes.")
+        return self
+
+
 class MappingJobRetryRequest(_JobInput):
-    """A new job ID for retrying saved failures; the service reads the original inputs."""
+    """Retry saved failures, with optional local inputs if the original AWS job is unavailable."""
 
     job_id: UUID
+    fallback_inputs: MappingJobRetryInputs | None = None
+
+    @model_validator(mode="after")
+    def validate_fallback_job_id(self) -> Self:
+        if self.fallback_inputs is not None and self.fallback_inputs.job_id != self.job_id:
+            raise ValueError("Fallback inputs must use the new retry job ID.")
+        return self
 
 
 class MappingJobResponse(BaseModel):

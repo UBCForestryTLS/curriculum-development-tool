@@ -11,7 +11,7 @@ from boto3.dynamodb.conditions import Attr, ConditionExpressionBuilder, Key
 from botocore.config import Config
 
 from app.config import get_settings
-from app.job_models import MappingJobRequest
+from app.job_models import MappingJobRequest, MappingJobRetryInputs
 
 
 # Batches aim to finish within 20 seconds. Leave extra time for active calls and cleanup.
@@ -79,15 +79,28 @@ class MappingJobStore:
         ]
         return self._create_job(request.model_dump(mode="json"), pairs)
 
-    def create_retry(self, source_job_id: UUID | str, job_id: UUID | str) -> dict[str, object] | None:
-        """Create a job for exactly the source's failed pairs, or return None if the source is missing."""
+    def create_retry(
+        self, source_job_id: UUID | str, job_id: UUID | str, *, fallback_inputs: MappingJobRetryInputs | None = None,
+    ) -> dict[str, object] | None:
+        """Retry the source's failed pairs, using Laravel's saved inputs only if that source is gone."""
         source_job_id, job_id = str(UUID(str(source_job_id))), str(UUID(str(job_id)))
         if source_job_id == job_id:
             raise MappingJobRetryError("Retry job must use a new job ID.")
+        if fallback_inputs is not None and str(fallback_inputs.job_id) != job_id:
+            raise MappingJobRetryError("Fallback inputs must use the new retry job ID.")
 
-        source = self.get(source_job_id)
+        try:
+            source = self.get(source_job_id)
+        except MappingJobExpiredError:
+            if fallback_inputs is None:
+                raise
+            source = None
         if source is None:
-            return None
+            if fallback_inputs is None:
+                return None
+            # Laravel keeps the imported failures and original inputs after AWS retention ends.
+            # Only a missing or expired source uses this fallback; storage failures still propagate.
+            return self._create_retry_from_saved_inputs(source_job_id, fallback_inputs)
         if not source["pairs_ready"] or source["status"] not in ("completed", "failed"):
             raise MappingJobRetryError("Only finished jobs can be retried.")
 
@@ -119,6 +132,21 @@ class MappingJobStore:
             ],
             "pairs": pairs,
         }
+        return self._create_job(inputs, pairs)
+
+    def _create_retry_from_saved_inputs(self, source_job_id: str, request: MappingJobRetryInputs) -> dict[str, object]:
+        """Rebuild only Laravel's saved failed pairs, preserving the original outcomes and levels."""
+        clos = {clo.l_outcome_id: clo.l_outcome for clo in request.course_learning_outcomes}
+        plos = {plo.pl_outcome_id: plo.pl_outcome for plo in request.program_learning_outcomes}
+        pairs = [
+            {"clo_id": pair.clo_id, "plo_id": pair.plo_id, "clo_text": clos[pair.clo_id], "plo_text": plos[pair.plo_id]}
+            for pair in request.pairs
+        ]
+        # Match DynamoDB's pair order so a lost retry response can be recovered even if
+        # the source expires between attempts. Both paths must fingerprint the same inputs.
+        pairs.sort(key=lambda pair: f"LO_PAIR#{pair['clo_id']}-{pair['plo_id']}")
+        inputs = request.model_dump(mode="json", exclude={"course_learning_outcomes", "program_learning_outcomes"})
+        inputs.update(retry_of_job_id=source_job_id, pairs=pairs)
         return self._create_job(inputs, pairs)
 
     def _create_job(self, inputs: dict[str, object], pairs: list[dict[str, object]]) -> dict[str, object]:

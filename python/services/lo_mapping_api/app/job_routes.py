@@ -49,10 +49,11 @@ def create_job(request: MappingJobRequest) -> dict[str, object]:
 def create_retry_job(job_id: UUID, request: MappingJobRetryRequest) -> dict[str, object]:
     """Create a new job for a finished job's failed pairs, leaving the original outcomes unchanged.
 
-    Reuse the new job ID if creation needs to be repeated. Processing starts through the run route.
+    Reuse the new job ID if creation needs to be repeated. Laravel can supply saved failed-pair
+    inputs if the AWS source has expired or been deleted. Processing starts through the run route.
     """
     try:
-        job = MappingJobStore().create_retry(job_id, request.job_id)
+        job = MappingJobStore().create_retry(job_id, request.job_id, fallback_inputs=request.fallback_inputs)
     except (MappingJobConflictError, MappingJobRetryError) as error:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error)) from None
     except (ValidationError, BotoCoreError, ClientError) as error:
