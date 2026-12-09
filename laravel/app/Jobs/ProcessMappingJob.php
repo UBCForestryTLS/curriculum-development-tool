@@ -98,9 +98,9 @@ class ProcessMappingJob implements ShouldQueue
         if ($job->status === 'pending') {
             // Reuse the saved UUID and inputs if creation succeeded but its response was lost.
             if ($job->retry_of_job_id !== null) {
-                // The retry endpoint selects the original failed pairs. Normal creation would
-                // rebuild every CLO/PLO combination, including pairs that already succeeded.
-                $progress = $client->createRetryJob($job->retry_of_job_id, $job->job_id);
+                // The retry endpoint normally reads failures from AWS. Our saved snapshot lets it
+                // rebuild those exact pairs if the source has expired, without repeating successful work.
+                $progress = $client->createRetryJob($job->retry_of_job_id, $job->job_id, $job->input_snapshot);
             } else {
                 $progress = $client->createJob($job->input_snapshot);
             }

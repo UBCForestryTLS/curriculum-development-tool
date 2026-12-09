@@ -38,10 +38,16 @@ class MappingApiClient
     }
 
     /** Create a new job for failed pairs only; reuse retryJobId if this request needs to be repeated. */
-    public function createRetryJob(string $sourceJobId, string $retryJobId): array
+    public function createRetryJob(string $sourceJobId, string $retryJobId, ?array $fallbackInputs = null): array
     {
+        $body = ['job_id' => $retryJobId];
+        if ($fallbackInputs !== null) {
+            // Send the saved snapshot in the same request. The API only uses it if the source is gone.
+            $body['fallback_inputs'] = $fallbackInputs;
+        }
+
         return $this->sendRequest('POST', '/jobs/'.rawurlencode($sourceJobId).'/retry', [
-            'json' => ['job_id' => $retryJobId],
+            'json' => $body,
         ]);
     }
 

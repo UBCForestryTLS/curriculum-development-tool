@@ -496,7 +496,7 @@ class ProcessMappingJobTest extends TestCase
         $this->assertSame(0, DB::table('jobs')->where('queue', 'mapping')->count());
         $createRetryRequest = fn ($request) => $request->method() === 'POST'
             && $request->url() === 'https://mapping.example.test/jobs/'.$source->job_id.'/retry'
-            && $request->data() === ['job_id' => $retry->job_id];
+            && $request->data() === ['job_id' => $retry->job_id, 'fallback_inputs' => $retry->input_snapshot];
         Http::assertSentInOrder([
             $createRetryRequest, $createRetryRequest,
             fn ($request) => $request->method() === 'POST' && $request->url() === 'https://mapping.example.test/jobs/'.$retry->job_id.'/run',

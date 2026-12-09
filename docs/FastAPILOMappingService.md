@@ -68,7 +68,9 @@ python -m app.cleanup_expired_jobs --max-jobs 10 --pair-limit 100
 
 Each run visits up to 10 expired jobs and deletes up to 100 pairs per job. It scans the table for expired summaries, so reads are not limited to those 10 jobs. Run again to finish larger jobs or continue after a failure; each summary is deleted only after its pairs. Active jobs, API keys and older records without expiry dates are left alone. Do not enable DynamoDB TTL on `expires_at`: it is only on the summary, and deleting that first would leave orphaned pairs.
 
-Nothing schedules this command automatically. Scheduling cleanup and supporting Laravel retries after the AWS source expires are still pending; finish that integration before enabling retention cleanup in a deployed environment.
+When a user retries failed pairs, Laravel sends its saved inputs and exact failed pairs along with the new job ID. The API uses those inputs only if the source has expired or been deleted; successful pairs are not repeated. Other service failures still follow the existing retry limits.
+
+Nothing schedules cleanup automatically. Scheduling it and full-flow deployment testing are still pending.
 
 ## Legacy SageMaker service
 
