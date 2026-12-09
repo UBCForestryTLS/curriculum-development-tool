@@ -41,6 +41,19 @@ def client(table, monkeypatch, tmp_path):
 
 
 @pytest.fixture
+def retry_body(job_payload):
+    retry_id = str(uuid4())
+    return {
+        "job_id": retry_id,
+        "fallback_inputs": {
+            **job_payload,
+            "job_id": retry_id,
+            "pairs": [{"clo_id": 21, "plo_id": 34}, {"clo_id": 22, "plo_id": 35}],
+        },
+    }
+
+
+@pytest.fixture
 def model_calls(client, monkeypatch):
     monkeypatch.setenv("LO_MAPPING_BEDROCK_REGION", "us-west-2")
     monkeypatch.setenv("LO_MAPPING_BEDROCK_MODEL_ID", "test-model")
@@ -249,20 +262,24 @@ def test_job_routes_reject_invalid_job_ids_before_accessing_storage(client, monk
     ids=["aws-error", "connection-error", "read-timeout", "throttling"],
 )
 def test_storage_failures_return_503_without_exposing_details(
-    client, job_payload, monkeypatch, operation, storage_error, action
+    client, job_payload, retry_body, table, monkeypatch, operation, storage_error, action
 ):
     # Authentication still succeeds; only the job storage or processing operation fails.
     if operation == "run":
         monkeypatch.setattr(job_routes, "run_batch", Mock(side_effect=storage_error))
+    elif operation == "create_retry":
+        # A failed read doesn't mean the source is missing. Saved inputs must not bypass this error.
+        monkeypatch.setattr(MappingJobStore, "get", Mock(side_effect=storage_error))
     else:
         if operation == "get_results_page":
             client.post("/jobs", json=job_payload)
         monkeypatch.setattr(MappingJobStore, operation, Mock(side_effect=storage_error))
 
+    before = table.scan()["Items"]
     if operation == "create":
         response = client.post("/jobs", json=job_payload)
     elif operation == "create_retry":
-        response = client.post(f"/jobs/{job_payload['job_id']}/retry", json={"job_id": str(uuid4())})
+        response = client.post(f"/jobs/{job_payload['job_id']}/retry", json=retry_body)
     elif operation == "run":
         response = client.post(f"/jobs/{job_payload['job_id']}/run")
     elif operation == "get_results_page":
@@ -273,14 +290,16 @@ def test_storage_failures_return_503_without_exposing_details(
     assert response.status_code == 503
     detail = "Job processing is unavailable." if operation == "run" else "Job storage is unavailable."
     assert response.json() == {"detail": {"message": detail, "action": action}}
+    assert table.scan()["Items"] == before
 
 
 @pytest.mark.parametrize(
     ("state", "status_code"),
     [("failed", 200), ("missing", 404), ("pending", 409), ("completed", 409), ("same-id", 409), ("used-id", 409)],
 )
-def test_retry_route_requires_a_finished_job_with_failures_and_a_new_id(
-    client, table, job_request, state, status_code
+@pytest.mark.parametrize("with_fallback", [False, True])
+def test_retry_route_uses_available_source_and_rejects_conflicts(
+    client, table, job_request, retry_body, state, status_code, with_fallback
 ):
     store = MappingJobStore(table)
     source_id, retry_id = str(job_request.job_id), str(uuid4())
@@ -302,12 +321,18 @@ def test_retry_route_requires_a_finished_job_with_failures_and_a_new_id(
         retry_id = existing["job_id"]
     before = table.scan()["Items"]
 
-    response = client.post(f"/jobs/{source_id}/retry", json={"job_id": retry_id})
+    body = {"job_id": retry_id}
+    if with_fallback:
+        body["fallback_inputs"] = {**retry_body["fallback_inputs"], "job_id": retry_id}
+    response = client.post(f"/jobs/{source_id}/retry", json=body)
 
+    if state == "missing" and with_fallback:
+        status_code = 200
     assert response.status_code == status_code
     if status_code == 200:
         assert response.json()["retry_of_job_id"] == source_id
-        assert response.json()["total_pairs"] == 1
+        # When the source still exists, its failures take priority over the supplied fallback.
+        assert response.json()["total_pairs"] == (2 if state == "missing" else 1)
         assert client.get(f"/jobs/{retry_id}").json() == response.json()
     else:
         # Rejected requests must leave both existing jobs and pair outcomes alone.
@@ -320,6 +345,24 @@ def test_retry_rejects_invalid_inputs_before_accessing_storage(client, job_paylo
     monkeypatch.setattr(job_routes, "MappingJobStore", constructor)
 
     response = client.post(f"/jobs/{job_payload['job_id']}/retry", json=body)
+
+    assert response.status_code == 422
+    constructor.assert_not_called()
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("pairs", []),
+    ("pairs", [{"clo_id": 21, "plo_id": 34}] * 2),
+    ("pairs", [{"clo_id": 999, "plo_id": 34}]),
+    ("pairs", [{"clo_id": 21, "plo_id": 999}]),
+    ("job_id", str(uuid4())),
+], ids=["empty", "duplicate", "unknown-clo", "unknown-plo", "different-job-id"])
+def test_retry_rejects_invalid_fallback_before_storage(client, job_payload, retry_body, monkeypatch, field, value):
+    retry_body["fallback_inputs"][field] = value
+    constructor = Mock(side_effect=AssertionError("Invalid fallback inputs reached storage."))
+    monkeypatch.setattr(job_routes, "MappingJobStore", constructor)
+
+    response = client.post(f"/jobs/{job_payload['job_id']}/retry", json=retry_body)
 
     assert response.status_code == 422
     constructor.assert_not_called()

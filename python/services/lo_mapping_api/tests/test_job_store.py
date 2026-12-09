@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from app import cleanup_expired_jobs
 from app.api_key_store import ApiKeyStore
 from app.api_keys import generate_api_key
-from app.job_models import MappingJobRequest
+from app.job_models import MappingJobRequest, MappingJobRetryInputs
 from app.job_store import MappingJobConflictError, MappingJobExpiredError, MappingJobLockError, MappingJobStore
 
 
@@ -241,6 +241,50 @@ def test_retry_creation_resumes_after_a_pair_write_fails(store, table, finished_
     assert resumed["created_at"] == partial_job["created_at"]
     assert len(store.get_pairs(retry_id)) == 2
     assert partial_pairs[0] in store.get_pairs(retry_id)
+
+
+@pytest.mark.parametrize("source_removed", [False, True], ids=["expired", "deleted"])
+@pytest.mark.parametrize("retry_already_created", [False, True], ids=["new-retry", "existing-retry"])
+def test_retry_uses_saved_inputs_after_source_expiry(
+    store, table, finished_job, job_payload, monkeypatch, source_removed, retry_already_created
+):
+    source_id, retry_id = finished_job["job_id"], uuid4()
+    original_pairs = store.get_pairs(source_id)
+    fallback = MappingJobRetryInputs.model_validate({
+        **job_payload,
+        "job_id": str(retry_id),
+        # Reverse the order to check that both creation paths still recognize the same work.
+        "pairs": [{"clo_id": 22, "plo_id": 35}, {"clo_id": 21, "plo_id": 34}],
+    })
+    if retry_already_created:
+        store.create_retry(source_id, retry_id)
+        store.save_pair_result(retry_id, 21, 34, mapping_scale_ids=[8], explanation="Already retried.")
+        previous_job, previous_pairs = store.get(retry_id), store.get_pairs(retry_id)
+
+    # Laravel still has its inputs whether the source is expired or cleanup has removed it.
+    monkeypatch.setattr("app.job_store.time", lambda: int(finished_job["expires_at"]))
+    if source_removed:
+        store.cleanup_expired_jobs()
+    retry = store.create_retry(source_id, retry_id, fallback_inputs=fallback)
+    pairs = store.get_pairs(retry_id)
+    assert retry["retry_of_job_id"] == source_id and retry["total_pairs"] == 2
+    assert retry["mapping_scale_options"] == finished_job["mapping_scale_options"]
+    assert [(p["clo_id"], p["plo_id"]) for p in pairs] == [(21, 34), (22, 35)]
+    for pair in pairs:
+        original = next(p for p in original_pairs if p["sk"] == pair["sk"])
+        assert (pair["clo_text"], pair["plo_text"]) == (original["clo_text"], original["plo_text"])
+    if retry_already_created:
+        assert retry == previous_job and pairs == previous_pairs
+    assert store.create_retry(source_id, retry_id, fallback_inputs=fallback) == retry
+
+    # Reusing the retry ID with different inputs must not replace anything already saved.
+    changed = fallback.model_copy(update={"program_id": 99})
+    with pytest.raises(MappingJobConflictError):
+        store.create_retry(source_id, retry_id, fallback_inputs=changed)
+    assert store.get(retry_id) == retry and store.get_pairs(retry_id) == pairs
+    assert store.get_pairs(source_id) == ([] if source_removed else original_pairs)
+    if not source_removed:
+        assert table.get_item(Key={"pk": finished_job["pk"], "sk": "METADATA"})["Item"] == finished_job
 
 
 def test_create_saves_job_metadata_and_initial_progress(store, table, job_request):

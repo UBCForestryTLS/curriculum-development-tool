@@ -58,12 +58,21 @@ class MappingApiClientTest extends TestCase
             'job_id' => 'job-1',
             'course_learning_outcomes' => [['l_outcome_id' => 21, 'l_outcome' => 'Apply ecological principles.']],
         ];
+        $retryInputs = array_replace($inputs, [
+            'job_id' => 'retry-1',
+            'pairs' => [['clo_id' => 21, 'plo_id' => 31]],
+        ]);
 
         return [
             'create job' => ['createJob', [$inputs], 'POST', '/jobs', $inputs],
             'run batch' => ['runBatch', ['job-1'], 'POST', '/jobs/job-1/run', []],
             'read progress' => ['getJob', ['job-1'], 'GET', '/jobs/job-1', []],
             'retry failed pairs' => ['createRetryJob', ['job-1', 'retry-1'], 'POST', '/jobs/job-1/retry', ['job_id' => 'retry-1']],
+            // Keep the saved inputs in the same request so an expired source can still be retried.
+            'retry with saved inputs' => [
+                'createRetryJob', ['job-1', 'retry-1', $retryInputs], 'POST', '/jobs/job-1/retry',
+                ['job_id' => 'retry-1', 'fallback_inputs' => $retryInputs],
+            ],
         ];
     }
 
