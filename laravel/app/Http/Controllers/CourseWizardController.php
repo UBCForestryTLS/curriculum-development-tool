@@ -458,12 +458,30 @@ class CourseWizardController extends Controller
             ->whereIn('program_learning_outcomes.program_id', $programIds)
             ->distinct()->pluck('program_learning_outcomes.program_id')->all();
 
+        // Load explanations once for the icons, including pairs kept from an original job after a retry.
+        // Results imported after a suggestion was saved must not replace its explanation yet.
+        $aiSuggestionExplanations = DB::table('mapping_job_results as results')
+            ->join('mapping_jobs as jobs', 'jobs.job_id', '=', 'results.job_id')
+            ->join('outcome_map_ai_suggestions as suggestions', function ($join) {
+                $join->on('suggestions.l_outcome_id', '=', 'results.clo_id')
+                    ->on('suggestions.pl_outcome_id', '=', 'results.plo_id');
+            })
+            ->where('jobs.course_id', $course_id)->whereIn('jobs.program_id', $programIds)
+            ->whereIn('jobs.status', ['completed', 'failed'])
+            ->where('results.processed', true)->whereNull('results.error')
+            ->whereColumn('results.created_at', '<=', 'suggestions.created_at')
+            ->orderByDesc('results.id')
+            ->get(['results.clo_id', 'results.plo_id', 'results.explanation'])
+            ->unique(fn ($result) => $result->clo_id.'-'.$result->plo_id)
+            ->mapWithKeys(fn ($result) => [$result->clo_id.'-'.$result->plo_id => $result->explanation]);
+
         return view('courses.wizard.step5')->with('course', $course)->with('courseDescription', $description)->with('faculties', $faculties)->with('departments', $departments)->with('campuses', $campuses)
             ->with('user', $user)->with('oAct', $oAct)->with('oAss', $oAss)->with('outcomeMapsCount', $outcomeMapsCount)
             ->with('isEditor', $isEditor)->with('isViewer', $isViewer)->with('courseUsers', $courseUsers)->with('standardsOutcomeMapCount', $standardsOutcomeMapCount)
             ->with('outcomeMapsCountPerProgram', $outcomeMapsCountPerProgram)->with('outcomeMapsCountPerProgramCLO', $outcomeMapsCountPerProgramCLO)->with('standard_categories', $standard_categories)
             ->with('expectedStandardOutcomeMapCount', $expectedStandardOutcomeMapCount)->with('expectedProgramOutcomeMapCount', $expectedProgramOutcomeMapCount)->with('hasNonAlignedCLO', $hasNonAlignedCLO)->with('l_outcomes', $l_outcomes)
-            ->with('mappingJobs', $mappingJobs)->with('programsWithAiSuggestions', $programsWithAiSuggestions);
+            ->with('mappingJobs', $mappingJobs)->with('programsWithAiSuggestions', $programsWithAiSuggestions)
+            ->with('aiSuggestionExplanations', $aiSuggestionExplanations);
     }
 
     public function step6($course_id, Request $request)

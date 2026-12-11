@@ -96,6 +96,11 @@ it('starts mapping, follows progress and displays suggestions without selecting 
         ->assertNotChecked($this->firstMapping.'[value="'.$this->scale->map_scale_id.'"]')
         ->assertMissing('#aiRetryHeader-'.$this->suffix)
         ->assertNoJavaScriptErrors();
+    // The icon explains the suggestion without selecting the checkbox beside it.
+    $page->assertSee('Hover over a purple AI icon to view the explanation.')
+        ->hover($this->firstSuggestion)
+        ->assertSeeIn('.tooltip-inner', 'The outcomes align.')
+        ->assertNotChecked($this->firstMapping.'[value="'.$this->scale->map_scale_id.'"]');
     $this->assertDatabaseCount('outcome_maps', 0);
 });
 
@@ -160,6 +165,9 @@ it('offers a failed-pair retry and follows the child job through completion', fu
         ->assertChecked($this->firstMapping.'[value="0"]')
         ->assertMissing('#aiRetryHeader-'.$this->suffix)
         ->assertNoJavaScriptErrors();
+
+    // The retry only contains the second pair. The first pair still uses its original explanation.
+    $page->hover($this->firstSuggestion)->assertSeeIn('.tooltip-inner', 'The outcomes align.');
 
     // The retry adds the missing suggestion without replacing the original job or manual mapping.
     expect($job->fresh()->status)->toBe('failed');
