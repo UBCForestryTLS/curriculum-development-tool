@@ -18,6 +18,7 @@ use App\Http\Controllers\HomeController;
 use App\Http\Controllers\InviteController;
 use App\Http\Controllers\LearningActivityController;
 use App\Http\Controllers\LearningOutcomeController;
+use App\Http\Controllers\MappingJobController;
 use App\Http\Controllers\MappingScaleController;
 use App\Http\Controllers\OptionalPriorities;
 use App\Http\Controllers\OutcomeMapController;
@@ -300,10 +301,13 @@ Route::post('/courseTopics/store', [CourseTopicController::class, 'store'])->nam
 Route::post('/courseMaterials/store', [CourseMaterialController::class, 'store'])->name('courseMaterials.store');
 
 Route::post('courseWizard/{courseId}/{programId}/manualMap', [CourseProgramController::class, 'updateManualMapStatus']);
-Route::post('courseWizard/{courseId}/{programId}/aiSuggestion', [CourseProgramController::class, 'updateAiSuggestionStatus']);
-Route::post('courseWizard/{courseId}/{programId}/generate-ai-suggestions', [CourseProgramController::class, 'generateAiSuggestions']);
-Route::post('courseWizard/{courseId}/{programId}/check-ai-results', [CourseProgramController::class, 'checkAiResults']);
-Route::post('courseWizard/{courseId}/{programId}/check-in-flight', [CourseProgramController::class, 'checkInFlight']);
+
+Route::post('/courseWizard/{course}/{program}/mapping-jobs', [MappingJobController::class, 'store'])
+    ->whereNumber(['course', 'program'])->name('mapping-jobs.store');
+Route::get('/courseWizard/{course}/{program}/mapping-jobs/{jobId}', [MappingJobController::class, 'show'])
+    ->whereNumber(['course', 'program'])->whereUuid('jobId')->name('mapping-jobs.show');
+Route::post('/courseWizard/{course}/{program}/mapping-jobs/{jobId}/retry', [MappingJobController::class, 'retry'])
+    ->whereNumber(['course', 'program'])->whereUuid('jobId')->name('mapping-jobs.retry');
 
 // Course materials (wizard metadata) + file uploads
 Route::post('/courses/{course}/materials/{material}/files', [CourseMaterialFileController::class, 'store'])->name('course.material.files.store');

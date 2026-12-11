@@ -187,6 +187,33 @@ php artisan serve
 
 Access the application at [http://localhost:8000](http://localhost:8000). If you want hot-reloading front-end assets while developing, also start the Vite dev server in a third terminal with `npm run dev`.
 
+### AI mapping (Bedrock refactor)
+
+The course mapping page now uses `python/services/lo_mapping_api`. Follow its [local setup instructions](./FastAPILOMappingService.md#mapping-api-bedrock-refactor) first, then set these in `laravel/.env` using the generated mapping API credentials:
+
+```dotenv
+LO_MAPPING_API_URL=http://127.0.0.1:8004
+LO_MAPPING_API_KEY_ID=replace-with-generated-key-id
+LO_MAPPING_API_KEY_SECRET=replace-with-generated-secret
+```
+
+For a deployed service, use its HTTPS API Gateway URL, including the stage path if needed. Keep these credentials server-side. `LO_MAPPING_SERVICE_URL` belongs to the legacy service and does not configure this API.
+
+From `laravel/`, apply the mapping job/result migrations and reload configuration:
+
+```bash
+php artisan migrate
+php artisan config:clear
+```
+
+Start the mapping worker in a separate terminal and leave it running:
+
+```bash
+php artisan queue:work mapping --queue=mapping
+```
+
+This uses the dedicated database queue even if `QUEUE_CONNECTION=sync`. Without this worker, submitted jobs stay pending. Restart it after changing code or configuration. Workers must share the database and cache used for job locks; the default file cache works for local workers sharing this checkout.
+
 ### Running Tests
 
 The project uses a separate `.env.testing` file and a dedicated test database so that running tests do not interfere with the development data.
@@ -232,7 +259,7 @@ The instructions below assume these defaults.
 
 **Running the test suite**:
 
-*Please note that this only runs the unit tests and feature tests. To run the End-to-end tests for the AI Suggestions service, please check `laravel\tests\Browser\AiSuggestionsE2E\README.md` for set up and running instructions.*
+*Please note that this only runs the unit tests and feature tests. For the legacy SageMaker AI Suggestions tests, see [laravel/tests/Browser/AiSuggestionsE2E/README.md](../laravel/tests/Browser/AiSuggestionsE2E/README.md).*
 
 ```
 composer test
@@ -240,7 +267,17 @@ composer test
 
 *To run the program report browser tests, please check [laravel/tests/Browser/ProgramReports/README.md](../laravel/tests/Browser/ProgramReports/README.md) for setup and running instructions.*
 
+For the new mapping workflow, run these from `laravel/` with dependencies installed and a migrated, seeded test database in `.env.testing`:
 
+```bash
+php scripts/check-test-db.php
+php vendor/bin/pest tests/Feature/MappingJob*Test.php tests/Feature/ProcessMappingJobTest.php tests/Unit/MappingApiClientTest.php
+npx playwright install chromium
+npm run build
+composer test:mapping-jobs-browser
+```
+
+Stop the Vite dev server before the browser tests so they use the built assets. These tests simulate processing and use the real Laravel routes. No mapping API, queue worker or AWS access is needed. Test data is rolled back after each test.
 
 ## Python Setup
 
@@ -278,6 +315,8 @@ pip install -r requirements.txt
 Also check the service's documentation under `docs/` for additional specific setup steps.
 
 ### Run the Service
+
+For `lo_mapping_api`, use the [Uvicorn command in its setup guide](./FastAPILOMappingService.md#mapping-api-bedrock-refactor). For the other services:
 
 ``` 
 python3 -m app.main 
