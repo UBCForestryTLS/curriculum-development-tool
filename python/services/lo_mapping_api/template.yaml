@@ -1,0 +1,173 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Run the CLO-PLO mapping API on Lambda using the existing DynamoDB table in Canada.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    ref:
+      - at: docs/FastAPILOMappingService.md
+        has: Mapping API routes, authentication and job retention
+
+Parameters:
+  MappingTableName:
+    Type: String
+    Default: lo-mapping-dev
+    AllowedPattern: '[a-zA-Z0-9_.-]{3,255}'
+    Description: Existing table with string keys pk and sk in the deployment region.
+  BedrockRegion:
+    Type: String
+    Default: us-west-2
+    AllowedPattern: '[a-z0-9-]+'
+  BedrockModelId:
+    Type: String
+    Default: qwen.qwen3-32b-v1:0
+    AllowedPattern: '[a-zA-Z0-9.:-]+'
+  BatchSize:
+    Type: String
+    Default: '12'
+    AllowedPattern: '[1-9][0-9]*'
+  Concurrency:
+    Type: String
+    Default: '2'
+    AllowedPattern: '[1-9][0-9]*'
+
+Resources:
+  ApiLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  FunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 14
+
+  MappingApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      # SAM adds the routes below to this definition and sets their integration timeouts.
+      DefinitionBody:
+        openapi: '3.0.1'
+        info:
+          title: !Ref AWS::StackName
+          version: '1.0'
+        paths: {}
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiLogs.Arn
+        # Compare the full request time with the time spent waiting for Lambda.
+        Format: >-
+          {"requestId":"$context.requestId","route":"$context.routeKey","status":"$context.status","elapsedMs":"$context.responseLatency","integrationMs":"$context.integrationLatency"}
+
+  MappingRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ProcessMappingJobs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt FunctionLogs.Arn
+              # The API only needs to read key hashes. Key management and cleanup run separately.
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${MappingTableName}'
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: 'API_KEY#*'
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:Query, dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${MappingTableName}'
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys: 'JOB#*'
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${BedrockRegion}::foundation-model/${BedrockModelId}'
+                  - !Sub 'arn:${AWS::Partition}:bedrock:${BedrockRegion}:${AWS::AccountId}:project/default'
+
+  MappingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      # Only stage app/ and requirements.txt. The service directory also contains local credentials.
+      CodeUri: .aws-sam/source/
+      Handler: app.handler.handler
+      Runtime: python3.13
+      Architectures: [arm64]
+      Role: !GetAtt MappingRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref FunctionLogs
+      MemorySize: 512
+      # The runner budgets 20 seconds. Leave time for setup, saving results and returning progress.
+      Timeout: 28
+      Environment:
+        Variables:
+          # Lambda sets AWS_REGION for DynamoDB. Only Bedrock uses a separate region.
+          LO_MAPPING_DYNAMODB_TABLE: !Ref MappingTableName
+          LO_MAPPING_BEDROCK_REGION: !Ref BedrockRegion
+          LO_MAPPING_BEDROCK_MODEL_ID: !Ref BedrockModelId
+          LO_MAPPING_BATCH_SIZE: !Ref BatchSize
+          LO_MAPPING_CONCURRENCY: !Ref Concurrency
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MappingApi
+            Method: GET
+            Path: /health
+            TimeoutInMillis: 29000
+        CreateJob:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MappingApi
+            Method: POST
+            Path: /jobs
+            TimeoutInMillis: 29000
+        JobStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MappingApi
+            Method: GET
+            Path: /jobs/{job_id}
+            TimeoutInMillis: 29000
+        RunBatch:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MappingApi
+            Method: POST
+            Path: /jobs/{job_id}/run
+            TimeoutInMillis: 29000
+        JobResults:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MappingApi
+            Method: GET
+            Path: /jobs/{job_id}/results
+            TimeoutInMillis: 29000
+        RetryJob:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref MappingApi
+            Method: POST
+            Path: /jobs/{job_id}/retry
+            TimeoutInMillis: 29000
+
+Outputs:
+  MappingApiUrl:
+    Description: HTTPS base URL for LO_MAPPING_API_URL in Laravel.
+    Value: !Sub 'https://${MappingApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}'
