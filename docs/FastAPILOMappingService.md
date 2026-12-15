@@ -2,7 +2,7 @@
 
 ## Mapping API (Bedrock refactor)
 
-The course mapping wizard now uses `python/services/lo_mapping_api`. Laravel queues the work, calls the API in batches, imports results and saves AI suggestions. Manual mappings stay unchanged. AWS deployment and full-flow testing are still pending; batch size and concurrency are starting values.
+The course mapping wizard now uses `python/services/lo_mapping_api`. Laravel queues the work, calls the API in batches, imports results and saves AI suggestions. Manual mappings stay unchanged.
 
 ### Local setup
 
@@ -41,6 +41,32 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8004
 ```
 
 `GET /health` confirms the API is running, but does not check AWS access. Actual mapping requests use real DynamoDB and Bedrock, even when the API runs locally.
+
+### Deploying the mapping API to AWS (dev)
+
+Make sure you have the AWS CLI and SAM CLI installed and Docker running. Sign in as shown in [Local setup](#local-setup) using a profile with access to deploy the dev stack. Run the following from `python/services/lo_mapping_api/`.
+
+```bash
+./build.sh
+sam validate --lint --template-file .aws-sam/build/template.yaml --region ca-central-1
+aws sts get-caller-identity --profile "$AWS_PROFILE"
+```
+
+Check that you're in the right AWS account before deploying. Lambda uses the settings in [template.yaml](../python/services/lo_mapping_api/template.yaml). Your local `.env` stays out of the build.
+
+By default, we use the existing `lo-mapping-dev` table in `ca-central-1` and call Qwen3 32B in `us-west-2`. We're starting with up to 12 pairs per batch and 2 concurrent Bedrock calls.
+
+```bash
+sam deploy --template-file .aws-sam/build/template.yaml \
+  --stack-name lo-mapping-api-dev --region ca-central-1 --profile "$AWS_PROFILE" \
+  --resolve-s3 --capabilities CAPABILITY_IAM --confirm-changeset
+```
+
+[`sam deploy`](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/sam-cli-command-reference-sam-deploy.html) uploads the build to S3 and may create a bucket for it. Review the proposed changes before confirming. The stack sets up API Gateway, one Lambda function for all routes, its IAM role and CloudWatch logs.
+
+1. Open the `MappingApiUrl` from the deployment output with `/health` appended. You should see `{"status":"ok"}`.
+2. Set `LO_MAPPING_API_URL` in `laravel/.env` to the same URL **without** `/health`. Use an API key from the same DynamoDB table.
+3. Follow [Setup](./Setup.md#ai-mapping-bedrock-refactor) to clear Laravel's config and restart the mapping worker. Try **AI Suggestions** on a small test course and check that the suggestions show up without changing any manual mappings.
 
 ### Routes and tests
 
