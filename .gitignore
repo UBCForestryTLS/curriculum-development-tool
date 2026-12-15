@@ -43,6 +43,7 @@ python/services/lo_mapping_service/deploy/*.zip
 **.env
 python/services/lo_mapping_service/deploy/*.zip
 python/services/lo_mapping_service/env
+python/services/lo_mapping_api/.aws-sam/
 python/services/syllabi_service/env
 
 # This is generated and downloaded by SyllabiTest.php
