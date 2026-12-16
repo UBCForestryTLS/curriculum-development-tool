@@ -5,11 +5,14 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Collection;
 
 class MappingJob extends Model
 {
     // A job stays active while Laravel is still saving its results, even if AWS has finished
     public const ACTIVE_STATUSES = ['pending', 'in_progress', 'importing'];
+
+    public const SCALE_FIELDS = ['map_scale_id', 'title', 'abbreviation', 'description'];
 
     protected $primaryKey = 'job_id';
 
@@ -53,6 +56,26 @@ class MappingJob extends Model
     public function results(): HasMany
     {
         return $this->hasMany(MappingJobResult::class, 'job_id', 'job_id');
+    }
+
+    /** Compare the outcome text by ID and the levels the model could choose from. */
+    public function inputsHaveChanged(array $clos, array $plos, Collection $levels, bool $allowAdditionalOutcomes = false): bool
+    {
+        $inputs = $this->input_snapshot;
+        $originalClos = array_column($inputs['course_learning_outcomes'], 'l_outcome', 'l_outcome_id');
+        $originalPlos = array_column($inputs['program_learning_outcomes'], 'pl_outcome', 'pl_outcome_id');
+
+        // Adding an outcome is a reason to update suggestions, but doesn't invalidate pairs already processed.
+        if (!$allowAdditionalOutcomes && (count($clos) !== count($originalClos) || count($plos) !== count($originalPlos))) {
+            return true;
+        }
+
+        // Changing a level's colour or display order doesn't change its meaning.
+        $currentLevels = $levels->map(fn ($level) => $level->only(self::SCALE_FIELDS))->keyBy('map_scale_id')->sortKeys();
+
+        return array_diff_assoc($originalClos, $clos) !== []
+            || array_diff_assoc($originalPlos, $plos) !== []
+            || collect($inputs['mapping_scales'])->keyBy('map_scale_id')->sortKeys()->all() !== $currentLevels->all();
     }
 
     /** Whether the page can offer a failed-pair retry. The retry endpoint checks these again. */

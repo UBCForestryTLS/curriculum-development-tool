@@ -104,6 +104,34 @@ it('starts mapping, follows progress and displays suggestions without selecting 
     $this->assertDatabaseCount('outcome_maps', 0);
 });
 
+it('offers an update after an outcome is added and keeps manual mappings', function () {
+    $job = app(MappingJobCreator::class)->createOrGetActive($this->course, $this->program, $this->user);
+    finishMappingBrowserJob($job);
+    $manualMapping = [
+        'l_outcome_id' => $this->clo->l_outcome_id, 'pl_outcome_id' => $this->plos[0]->pl_outcome_id, 'map_scale_id' => 0,
+    ];
+    DB::table('outcome_maps')->insert($manualMapping);
+    $button = '#buttonAISuggestionHeader-'.$this->suffix;
+    $modal = '#AiSuggestionConfirmation'.$this->course->course_id.$this->program->program_id;
+    $page = visit($this->wizardUrl);
+    $page->assertMissing($button);
+
+    // Changing the inputs should offer a new job, but only queue it once the user confirms.
+    $this->program->programLearningOutcomes()->create(['pl_outcome' => 'Interpret field data.']);
+    $page->refresh()->assertSeeIn($button, 'Update AI Suggestions')->click($button)->assertVisible($modal);
+    $this->assertDatabaseCount('jobs', 0);
+    $page->click($modal.' .btn-success')->assertVisible('#aiCheckingHeader-'.$this->suffix)
+        ->assertMissing($button)->assertPresent($this->firstSuggestion);
+    $update = MappingJob::where('status', 'pending')->sole();
+    expect($update->total_pairs)->toBe(3);
+    finishMappingBrowserJob($update);
+
+    $page->assertAttribute('#mappingOptions-'.$this->suffix, 'data-mapping-job-status', 'completed')
+        ->assertMissing($button)->assertNoJavaScriptErrors();
+    $this->assertDatabaseCount('outcome_map_ai_suggestions', 3);
+    $this->assertDatabaseHas('outcome_maps', $manualMapping);
+});
+
 it('resumes the same job and keeps unsaved manual edits when suggestions finish', function () {
     $this->postJson(route('mapping-jobs.store', [$this->course->course_id, $this->program->program_id]))->assertStatus(202);
     $job = MappingJob::sole();
@@ -168,6 +196,9 @@ it('offers a failed-pair retry and follows the child job through completion', fu
 
     // The retry only contains the second pair. The first pair still uses its original explanation.
     $page->hover($this->firstSuggestion)->assertSeeIn('.tooltip-inner', 'The outcomes align.');
+    $page->assertMissing('#buttonAISuggestionHeader-'.$this->suffix);
+    $this->course->learningOutcomes()->create(['l_outcome' => 'Identify local species.']);
+    $page->refresh()->assertSeeIn('#buttonAISuggestionHeader-'.$this->suffix, 'Update AI Suggestions');
 
     // The retry adds the missing suggestion without replacing the original job or manual mapping.
     expect($job->fresh()->status)->toBe('failed');

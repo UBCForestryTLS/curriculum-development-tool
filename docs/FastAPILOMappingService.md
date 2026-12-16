@@ -2,7 +2,7 @@
 
 ## Mapping API (Bedrock refactor)
 
-The course mapping wizard now uses `python/services/lo_mapping_api`. Laravel queues the work, calls the API in batches, imports results and saves AI suggestions. Manual mappings stay unchanged.
+The course mapping wizard now uses `python/services/lo_mapping_api`. Laravel queues the work, calls the API in batches, imports results and saves AI suggestions. If outcomes or mapping levels change, select **Update AI Suggestions** in Step 5 to rerun the mapping. Manual mappings stay unchanged.
 
 ### Local setup
 

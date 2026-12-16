@@ -385,7 +385,7 @@ class CourseWizardController extends Controller
         $numClos = LearningOutcome::where('course_id', $course_id)->count();
         $numStandards = Standard::where('standard_category_id', $course->standard_category_id)->count();
         // get the total number of program outcome maps possible for a course
-        $coursePrograms = $course->programs;
+        $coursePrograms = $course->programs->loadMissing(['programLearningOutcomes', 'mappingScaleLevels']);
         $expectedProgramOutcomeMapCount = 0;
         foreach ($coursePrograms as $program) {
             // multiple number of CLOs by num of PLOs
@@ -436,19 +436,28 @@ class CourseWizardController extends Controller
         // Restore the latest job and its retry option when someone comes back to this page.
         // Loading the wizard should not need a request to the mapping service.
         $programIds = $coursePrograms->pluck('program_id');
-        $mappingJobs = MappingJob::where('course_id', $course_id)
+        $jobHistory = MappingJob::where('course_id', $course_id)
             ->whereIn('program_id', $programIds)
-            // Follow the retry instead of its original job, even if they were created in the same second.
-            ->whereNotExists(function ($query) {
-                $query->selectRaw('1')->from('mapping_jobs as retries')
-                    ->whereColumn('retries.retry_of_job_id', 'mapping_jobs.job_id');
-            })
             ->orderByDesc('created_at')->orderByDesc('job_id')
-            ->get(['job_id', 'program_id', 'status', 'total_pairs', 'processed_pairs', 'errored_pairs'])
+            ->get(['job_id', 'retry_of_job_id', 'program_id', 'status', 'total_pairs', 'processed_pairs', 'errored_pairs']);
+        // Follow the retry instead of its original job, even if they were created in the same second.
+        $mappingJobs = $jobHistory->except($jobHistory->pluck('retry_of_job_id')->filter()->all())
             // An active job takes priority over old failures, including when creation times tie.
             ->sortByDesc(fn ($job) => in_array($job->status, MappingJob::ACTIVE_STATUSES, true))
             ->unique('program_id')
             ->keyBy('program_id');
+
+        // A retry only includes failed pairs. Compare against the last full request for each program.
+        $fullJobIds = $jobHistory->whereNull('retry_of_job_id')->unique('program_id')->pluck('job_id');
+        $fullJobs = MappingJob::whereKey($fullJobIds)->get(['program_id', 'input_snapshot'])->keyBy('program_id');
+        $currentClos = $l_outcomes->pluck('l_outcome', 'l_outcome_id')->all();
+        $programsWithChangedInputs = $coursePrograms->filter(function ($program) use ($fullJobs, $currentClos) {
+            return $fullJobs->get($program->program_id)?->inputsHaveChanged(
+                $currentClos,
+                $program->programLearningOutcomes->pluck('pl_outcome', 'pl_outcome_id')->all(),
+                $program->mappingScaleLevels,
+            );
+        })->pluck('program_id')->all();
 
         // The new worker saves suggestions without setting the old service's completion flag.
         $programsWithAiSuggestions = DB::table('outcome_map_ai_suggestions')
@@ -481,6 +490,7 @@ class CourseWizardController extends Controller
             ->with('outcomeMapsCountPerProgram', $outcomeMapsCountPerProgram)->with('outcomeMapsCountPerProgramCLO', $outcomeMapsCountPerProgramCLO)->with('standard_categories', $standard_categories)
             ->with('expectedStandardOutcomeMapCount', $expectedStandardOutcomeMapCount)->with('expectedProgramOutcomeMapCount', $expectedProgramOutcomeMapCount)->with('hasNonAlignedCLO', $hasNonAlignedCLO)->with('l_outcomes', $l_outcomes)
             ->with('mappingJobs', $mappingJobs)->with('programsWithAiSuggestions', $programsWithAiSuggestions)
+            ->with('programsWithChangedInputs', $programsWithChangedInputs)
             ->with('aiSuggestionExplanations', $aiSuggestionExplanations);
     }
 

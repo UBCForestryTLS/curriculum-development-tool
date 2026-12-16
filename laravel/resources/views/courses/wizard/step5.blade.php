@@ -60,11 +60,15 @@
                                         @php
                                             $mappingJob = $mappingJobs->get($courseProgram->program_id);
                                             $_inFlight = $mappingJob && in_array($mappingJob->status, \App\Models\MappingJob::ACTIVE_STATUSES, true);
-                                            $canRetryMapping = $mappingJob && $mappingJob->canRetryFailedPairs();
+                                            $inputsChanged = in_array($courseProgram->program_id, $programsWithChangedInputs, true);
+                                            // Retrying failed pairs would reuse the old inputs. Offer a new job if anything changed.
+                                            $canRetryMapping = !$inputsChanged && $mappingJob && $mappingJob->canRetryFailedPairs();
                                             $hasFailedMappingJob = $mappingJob && $mappingJob->status === 'failed';
                                             $_hasAiSuggestions = $courseProgram->pivot->ai_suggestion_status
                                                 || in_array($courseProgram->program_id, $programsWithAiSuggestions);
                                             $_manualMapStarted = (bool) $courseProgram->pivot->manual_map_status;
+                                            $showUpdate = $inputsChanged || ($_hasAiSuggestions && $hasFailedMappingJob && !$canRetryMapping);
+                                            $aiButtonText = $showUpdate ? 'Update AI Suggestions' : 'AI Suggestions';
                                         @endphp
 
                                         <div class="modal fade" id="AiSuggestionConfirmation{{$course->course_id}}{{$courseProgram->program_id}}" tabindex="-1" role="dialog" aria-labelledby="AiSuggestionConfirmation" aria-hidden="true">
@@ -75,7 +79,7 @@
                                                         <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                                                     </div>
                                                         <div class="modal-body">
-                                                            <p>Generate AI suggestions for this course and program? Your saved mappings will not be changed.</p>
+                                                            <p>{{ $showUpdate ? 'Update' : 'Generate' }} AI suggestions for this course and program? Your saved mappings will not be changed.</p>
                                                         </div>
                                                         <div class="modal-footer">
                                                             <button style="width:60px" type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">No</button>
@@ -101,19 +105,20 @@
                                                     </button>
 
                                                     <!-- AI Suggestion button -->
-                                                    @if(!$_hasAiSuggestions || $_inFlight || $canRetryMapping)
+                                                    @if($courseProgram->programLearningOutcomes->isNotEmpty() && $courseProgram->mappingScaleLevels->isNotEmpty()
+                                                        && (!$_hasAiSuggestions || $_inFlight || $canRetryMapping || $showUpdate))
                                                         @php
-                                                            $_aiBtnClass     = ($_manualMapStarted && !$_inFlight && !$canRetryMapping) ? 'd-flex' : 'd-none';
+                                                            $_aiBtnClass     = (($_manualMapStarted || $_hasAiSuggestions) && !$_inFlight && !$canRetryMapping) ? 'd-flex' : 'd-none';
                                                             $_aiStatusClass  = (($_manualMapStarted || $_hasAiSuggestions) && ($_inFlight || $canRetryMapping)) ? 'd-flex' : 'd-none';
                                                         @endphp
-                                                        <span id="buttonAISuggestionHeader-{{$course->course_id}}-{{$courseProgram->program_id}}"
+                                                        <button id="buttonAISuggestionHeader-{{$course->course_id}}-{{$courseProgram->program_id}}"
                                                               class="btn btn-sm {{ $_aiBtnClass }} me-3 col-2 justify-content-center"
-                                                              role="button"
+                                                              type="button"
                                                               style="background-color: #40B4E5; color:white;"
                                                               data-bs-toggle="modal" data-bs-target="#AiSuggestionConfirmation{{$course->course_id}}{{$courseProgram->program_id}}">
                                                             <img src="{{ asset('img/AISuggestionWhite.png') }}" alt="icon" style="height: 1em; width: auto;" class="me-1">
-                                                            AI Suggestion
-                                                        </span>
+                                                            {{ $aiButtonText }}
+                                                        </button>
                                                         <!-- AI progress and retry controls -->
                                                         <div id="aiStatusHeader-{{$course->course_id}}-{{$courseProgram->program_id}}"
                                                              class="{{ $_aiStatusClass }} align-items-center me-3">
@@ -194,7 +199,7 @@
                                                                     <button id="buttonManualMap[{{$course->course_id}}][{{$courseProgram->program_id}}]" type="button" class="btn btn-sm btn-primary col-3 py-2" onclick="showManualMapDiv({{$course->course_id}}, {{$courseProgram->program_id}})">Create Manually</button>
                                                                     <button id="buttonAISuggestionCenter-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-sm btn-primary col-3 py-2 {{ $_aiSuggestionsBtnHidden ? 'd-none' : '' }}"
                                                                             data-bs-toggle="modal" data-bs-target="#AiSuggestionConfirmation{{$course->course_id}}{{$courseProgram->program_id}}">
-                                                                        <img src="{{asset('img/AISuggestionWhite.png')}}" alt="icon" style="height: 1.5em; width: auto;" class="me-2">AI Suggestions</button>
+                                                                        <img src="{{asset('img/AISuggestionWhite.png')}}" alt="icon" style="height: 1.5em; width: auto;" class="me-2">{{ $aiButtonText }}</button>
                                                                     <button id="aiCheckingCenter-{{$course->course_id}}-{{$courseProgram->program_id}}" type="button" class="btn btn-sm btn-secondary col-3 py-2 {{ $_checkingBtnHidden ? 'd-none' : '' }}" disabled>
                                                                         <span class="spinner-border spinner-border-sm me-2" role="status" aria-hidden="true"></span>
                                                                         Waiting for AI suggestions...
@@ -644,8 +649,8 @@
         setRetryAvailable(courseId, programId, false);
         const aiBtnHeader = document.getElementById(`buttonAISuggestionHeader-${courseId}-${programId}`);
         const aiBtnCenter = document.getElementById(`buttonAISuggestionCenter-${courseId}-${programId}`);
-        if (aiBtnHeader) aiBtnHeader.classList.add('d-none');
-        if (aiBtnCenter) aiBtnCenter.classList.add('d-none');
+        setHidden(aiBtnHeader, true);
+        setHidden(aiBtnCenter, true);
 
         setHidden(document.getElementById(`aiStatusHeader-${courseId}-${programId}`), false);
 

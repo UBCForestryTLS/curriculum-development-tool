@@ -131,7 +131,7 @@ class MappingJobCreator
             'program_learning_outcomes' => $program->programLearningOutcomes()->orderBy('pl_outcome_id')
                 ->get(['pl_outcome_id', 'pl_outcome'])->toArray(),
             'mapping_scales' => $program->mappingScaleLevels()->get()
-                ->map(fn ($scale) => $scale->only(['map_scale_id', 'title', 'abbreviation', 'description']))->all(),
+                ->map(fn ($scale) => $scale->only(MappingJob::SCALE_FIELDS))->all(),
         ];
 
         // Match the API's input requirements without trimming or otherwise changing the saved text.

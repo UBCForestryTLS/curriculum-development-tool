@@ -90,25 +90,15 @@ class MappingJobSuggestionApplier
     /** Reject changed inputs before writing suggestions; compare the same fields sent to the model. */
     private function ensureInputsAreCurrent(MappingJob $job): void
     {
-        $inputs = $job->input_snapshot;
-        $originalClos = array_column($inputs['course_learning_outcomes'], 'l_outcome', 'l_outcome_id');
-        $originalPlos = array_column($inputs['program_learning_outcomes'], 'pl_outcome', 'pl_outcome_id');
         $currentClos = $job->course()->firstOrFail()->learningOutcomes()->sharedLock()
             ->pluck('l_outcome', 'l_outcome_id')->all();
         $program = $job->program()->firstOrFail();
         $currentPlos = $program->programLearningOutcomes()->sharedLock()
             ->pluck('pl_outcome', 'pl_outcome_id')->all();
-        $levelFields = ['map_scale_id', 'title', 'abbreviation', 'description'];
-        $currentLevels = $program->mappingScaleLevels()->sharedLock()->get()
-            ->map(fn ($level) => $level->only($levelFields))->keyBy('map_scale_id')->sortKeys()->all();
-        $originalLevels = collect($inputs['mapping_scales'])->keyBy('map_scale_id')->sortKeys()->all();
+        $currentLevels = $program->mappingScaleLevels()->sharedLock()->get();
 
         // Only compare outcomes included in this job, so a failed-pair retry can use a smaller set.
-        // Any change to the available levels matters, since the model chose from that whole list.
-        // Colour and display order aren't part of a level's meaning and don't invalidate its result.
-        if (array_diff_assoc($originalClos, $currentClos) !== []
-            || array_diff_assoc($originalPlos, $currentPlos) !== []
-            || $originalLevels !== $currentLevels) {
+        if ($job->inputsHaveChanged($currentClos, $currentPlos, $currentLevels, allowAdditionalOutcomes: true)) {
             throw new DomainException('Mapping inputs changed after this job was created. Generate new suggestions.');
         }
     }
