@@ -96,7 +96,7 @@ Each run visits up to 10 expired jobs and deletes up to 100 pairs per job. It sc
 
 When a user retries failed pairs, Laravel sends its saved inputs and exact failed pairs along with the new job ID. The API uses those inputs only if the source has expired or been deleted; successful pairs are not repeated. Other service failures still follow the existing retry limits.
 
-Nothing schedules cleanup automatically. Scheduling it and full-flow deployment testing are still pending.
+For now, run the cleanup command manually. Automatic scheduling is still pending.
 
 ## Legacy SageMaker service
 
