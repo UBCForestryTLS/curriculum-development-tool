@@ -6,10 +6,13 @@ This application is split into a primary Laravel web application and a set of Py
 
 - `laravel/`: the main user interface of the Curriculum Mapping Tool with courses, programs, syllabi, persistence, permissions, and reporting
 - `python/services/syllabi_service/`: a FastAPI service that parses uploaded syllabus files and extracts structured course data
-- `python/services/lo_mapping_service/`: a FastAPI service that prepares and manages learning-outcome mapping via LLM (Qwen/Qwen3-8B) and post-processes the results
+- `python/services/lo_mapping_api/`: the new FastAPI mapping service using Bedrock, with job and pair storage in DynamoDB
+- `python/services/lo_mapping_service/`: the legacy SageMaker mapping service, retained during the refactor
 - `python/services/text_extraction_service/`: a FastAPI service that extracts text from PDF course materials (with Tesseract OCR if it's a scanned PDF) and also extracts likely topics based on keyword extraction and font properties
 
 ![Architecture Diagram](./images/ArchitectureDiagram.png)
+
+The diagram predates the Bedrock mapping refactor. The current mapping flow is described below; its AWS deployment is still pending.
 
 ## Laravel Application
 
@@ -53,26 +56,11 @@ For service-specific notes, see [FastAPI Syllabi Service](./FastAPISyllabiServic
 
 ### Learning Outcome Mapping Service
 
-`python/services/lo_mapping_service/` is a FastAPI application for asynchronous CLO-to-PLO or standards mapping.
+`python/services/lo_mapping_api/` accepts CLO–PLO jobs, processes bounded batches through Bedrock, and stores progress and pair outcomes in DynamoDB. The same table holds hashed API credentials. Protected routes let Laravel create jobs, run batches, retrieve results and retry failed pairs.
 
-Its responsibilities are to:
+Locally, FastAPI runs through Uvicorn. For AWS deployment, `app.handler.handler` wraps the app with Mangum so API Gateway can send requests to the routes through one Lambda handler. DynamoDB stays in Canada; Bedrock uses `us-west-2`.
 
-- accept mapping requests through `POST /map-program-outcomes`
-- generate batch tranform input records from course outcomes, program outcomes, and mapping scales
-- persist request state in DynamoDB with processing status
-- store batch input/output references in S3
-- invoke Lambda functions to start and monitor batch inference jobs
-- post-process model output into structured mapping results
-- send the final results to the tool HTTP endpoint configured by `LARAVEL_API_URL`
-
-It also provides:
-
-- `GET /health` for service health checks
-- `POST /get-processed-results` for demand-based access to mappinf results
-- `POST /process-batch-transform-results` to trigger result processing in the background (This would no longer be needed with scheduled and demand-based access of results)
-
-
-For service-specific notes, see [FastAPI LO Mapping Service](./FastAPILOMappingService.md)
+See [FastAPI LO Mapping Service](./FastAPILOMappingService.md) for setup and the retained legacy SageMaker documentation.
 
 ## How The Services Interact
 
@@ -89,14 +77,10 @@ In this flow, communication is synchronous HTTP from the Laravel queue job to Fa
 
 ### 2. Learning Outcome Mapping Flow
 
-1. User submits a mapping request in the Laravel Tool
-2. A request is sent to Python `POST /map-program-outcomes` whose payload contains course id, program id, course outcomes, program outcomes, and mapping scales.
-3. The service creates batch tranform input records and uploads them to S3.
-4. It creates a DynamoDB request record with statuses such as `PENDING`, `IN_PROGRESS`, `AWAITING_COMPLETION`, or `AWAITING_COMPLETION_FAILED`.
-5. A Lambda function starts the batch tranform job for the oldest job in `PENDING` status stored in DynamoDB if no job is running, otherwise does nothing.
-6. When inference completes, eventbridge triggers the result-processing lambda function which updates the staus of corresponding job in DynamoDB and starts batch tranform job for the oldest record in DynamoDB in `PENDING` status
-7. A scheduled job or demand-based request from Laravel tool runs `process_records` in FastAPI
-8. The output is read from S3 and converted into structured mapping results such as `clo_id`, `plo_id`, `is_mapped`, `map_labels`, and `explanation`.
-9. The mapping service sends those processed results to a Laravel endpoint defined by `LARAVEL_API_URL`.
+1. The user requests AI suggestions in the course mapping wizard. Laravel saves the inputs in `mapping_jobs` and queues `ProcessMappingJob` on the dedicated `mapping` connection and queue.
+2. The worker calls the Python API to create the job and process batches. The browser polls Laravel's saved progress while this runs.
+3. The API calls Bedrock for each pair and saves results or errors in DynamoDB. Job locks prevent overlapping batches.
+4. Laravel imports results one page per queue execution into `mapping_job_results`. Once the final import is complete, it writes successful outcomes to `outcome_map_ai_suggestions`. Manual mappings in `outcome_maps` are left alone.
+5. The wizard displays the suggestions, preserving unsaved edits. A user can request a new retry job for saved failed pairs.
 
-The core backend functionality for the LO Mapping Service in Python service and UI changes needed to support learning outcome mapping in Laravel are largely complete. The remaining work is the final end-to-end testing of backend functionality and integration with Laravel.
+The worker limits retries for temporary service failures and checks saved progress before continuing. AWS deployment and full-flow testing are still needed before finalizing batch size and concurrency.
