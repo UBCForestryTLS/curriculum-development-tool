@@ -38,7 +38,7 @@ class ProcessMappingJobTest extends TestCase
             'timeout' => 35, 'connect_timeout' => 5,
         ]]);
         Http::preventStrayRequests();
-        // Keep queue delays predictable. We advance this clock instead of sleeping.
+        // Successful steps should run back to back. Only advance the clock for retries and lock waits.
         $this->freezeTime();
     }
 
@@ -95,26 +95,22 @@ class ProcessMappingJobTest extends TestCase
         Http::assertSentCount(2);
 
         // Save one page, then run another batch before continuing from its cursor.
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame(1, $job->results()->count());
         // Imported rows aren't suggestions yet. Wait until the final import is complete.
         $this->assertDatabaseMissing('outcome_map_ai_suggestions', ['l_outcome_id' => $this->cloId]);
         $savedId = $job->results()->sole()->id;
         Http::assertSentCount(3);
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame('in_progress', $job->fresh()->status);
         $this->assertSame(2, $job->fresh()->processed_pairs);
         Http::assertSentCount(5);
 
         // An empty page with a cursor should also give way to the next batch.
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame(1, $job->results()->count());
         Http::assertSentCount(6);
 
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertDatabaseHas('mapping_jobs', [
             'job_id' => $job->job_id, 'status' => 'importing',
@@ -122,11 +118,9 @@ class ProcessMappingJobTest extends TestCase
         ]);
         $this->assertDatabaseMissing('outcome_map_ai_suggestions', ['l_outcome_id' => $this->cloId]);
         // AWS has finished, but Laravel must make a fresh pass before marking its job complete.
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame('importing', $job->fresh()->status);
         $this->assertDatabaseMissing('outcome_map_ai_suggestions', ['l_outcome_id' => $this->cloId]);
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame('completed', $job->fresh()->status);
         $this->assertDatabaseHas('outcome_map_ai_suggestions', [
@@ -181,7 +175,6 @@ class ProcessMappingJobTest extends TestCase
         Http::assertSentCount(1);
         Http::assertSent(fn ($request) => $request->method() === 'GET'
             && $request->url() === 'https://mapping.example.test/jobs/'.$job->job_id);
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame($status, $job->fresh()->status);
         $this->assertDatabaseHas('outcome_map_ai_suggestions', [...$oldSuggestion, 'pl_outcome_id' => $this->ploIds[0]]);
@@ -407,7 +400,6 @@ class ProcessMappingJobTest extends TestCase
         dispatch($worker);
         $this->runWorker();
         $savedId = $job->results()->sole()->id;
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
         $this->assertSame('importing', $job->fresh()->status);
         $this->assertSame($savedId, $job->results()->sole()->id);
@@ -483,7 +475,6 @@ class ProcessMappingJobTest extends TestCase
         $this->advanceToNextAttempt(5);
         $this->runWorker();
         $this->assertSame('importing', $retry->fresh()->status);
-        $this->advanceToNextAttempt(1);
         $this->runWorker();
 
         $this->assertSame($finished['status'], $retry->fresh()->status);

@@ -62,7 +62,7 @@ class ProcessMappingJob implements ShouldQueue
                     return null;
                 }
                 if ($job->status === 'importing' || $this->importResults) {
-                    return $this->importResultsPage($job, $importer, $suggestionApplier) ? 1 : null;
+                    return $this->importResultsPage($job, $importer, $suggestionApplier) ? 0 : null;
                 }
 
                 $this->processBatch($job, $client);
@@ -73,14 +73,14 @@ class ProcessMappingJob implements ShouldQueue
                 }
                 $this->importResults = true;
 
-                return 1;
+                return 0;
             } catch (MappingApiException $exception) {
                 return $this->retryDelay($exception);
             }
         });
 
         // Queue after releasing the lock. Carry retry counts forward without copying the running queue job.
-        // A delayed job frees the worker to handle other work instead of sleeping here.
+        // Queue successful steps right away so the worker doesn't go to sleep between batches and imports.
         if (is_int($nextDelay)) {
             $next = new self($this->jobId);
             $next->failureCount = $this->failureCount;
