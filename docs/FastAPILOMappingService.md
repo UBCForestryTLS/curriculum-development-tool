@@ -17,7 +17,7 @@ python -m pip install -r requirements-dev.txt
 
 Copy `.env.example` to `.env` if you do not already have one. Set `AWS_REGION` and `LO_MAPPING_DYNAMODB_TABLE` to the Canadian region and table chosen for this environment. The example table name is a placeholder. The API needs an existing DynamoDB table with string keys `pk` (partition key) and `sk` (sort key); it does not create the table.
 
-The example uses Bedrock model `qwen.qwen3-32b-v1:0` in `us-west-2`, with batches of up to 12 pairs and concurrency 2. Python reads `.env` from the current directory, so run these commands from `lo_mapping_api/`. Shell environment values override the file.
+The example uses Bedrock model `qwen.qwen3-32b-v1:0` in `us-west-2`, with batches of up to 18 pairs and 3 concurrent Bedrock calls. Python reads `.env` from the current directory, so run these commands from `lo_mapping_api/`. Shell environment values override the file.
 
 For local AWS access, use your configured SSO profile in this terminal:
 
@@ -54,7 +54,7 @@ aws sts get-caller-identity --profile "$AWS_PROFILE"
 
 Check that you're in the right AWS account before deploying. Lambda uses the settings in [template.yaml](../python/services/lo_mapping_api/template.yaml). Your local `.env` stays out of the build.
 
-By default, we use the existing `lo-mapping-dev` table in `ca-central-1` and call Qwen3 32B in `us-west-2`. We're starting with up to 12 pairs per batch and 2 concurrent Bedrock calls.
+By default, we use the existing `lo-mapping-dev` table in `ca-central-1` and call Qwen3 32B in `us-west-2`. Each batch processes up to 18 pairs with up to 3 concurrent Bedrock calls.
 
 ```bash
 sam deploy --template-file .aws-sam/build/template.yaml \

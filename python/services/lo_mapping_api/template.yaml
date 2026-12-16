@@ -26,11 +26,11 @@ Parameters:
     AllowedPattern: '[a-zA-Z0-9.:-]+'
   BatchSize:
     Type: String
-    Default: '12'
+    Default: '18'
     AllowedPattern: '[1-9][0-9]*'
   Concurrency:
     Type: String
-    Default: '2'
+    Default: '3'
     AllowedPattern: '[1-9][0-9]*'
 
 Resources:

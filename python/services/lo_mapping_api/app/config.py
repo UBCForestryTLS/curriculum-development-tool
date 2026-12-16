@@ -33,9 +33,8 @@ class BedrockSettings(_EnvironmentSettings):
 class BatchSettings(_EnvironmentSettings):
     """Limits for how many pairs a batch can process and how many calls can run together."""
 
-    # These are starting values; adjust them after testing the complete API flow.
-    batch_size: int = Field(default=12, validation_alias="LO_MAPPING_BATCH_SIZE", gt=0)
-    concurrency: int = Field(default=2, validation_alias="LO_MAPPING_CONCURRENCY", gt=0)
+    batch_size: int = Field(default=18, validation_alias="LO_MAPPING_BATCH_SIZE", gt=0)
+    concurrency: int = Field(default=3, validation_alias="LO_MAPPING_CONCURRENCY", gt=0)
 
 
 def get_settings() -> Settings:

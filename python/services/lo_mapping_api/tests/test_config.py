@@ -170,7 +170,7 @@ def test_invalid_bedrock_settings_do_not_block_dynamodb_configuration(monkeypatc
 
 def test_batch_settings_use_defaults_without_aws_configuration():
     # We can load the batch limits before setting up either AWS connection.
-    assert get_batch_settings().model_dump() == {"batch_size": 12, "concurrency": 2}
+    assert get_batch_settings().model_dump() == {"batch_size": 18, "concurrency": 3}
 
 
 def test_batch_settings_load_from_env_file_and_allow_shell_overrides(tmp_path, monkeypatch):
