@@ -1,5 +1,6 @@
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from time import monotonic
+from typing import Any
 from uuid import UUID
 
 from botocore.config import Config
@@ -76,7 +77,15 @@ def run_batch(
     return progress
 
 
-def _run_locked_batch(job_id, job, store, bedrock_client, settings, deadline, lock_token):
+def _run_locked_batch(
+    job_id: UUID | str,
+    job: dict[str, Any],
+    store: MappingJobStore,
+    bedrock_client: BedrockClient | None,
+    settings: BatchSettings,
+    deadline: float,
+    lock_token: str,
+) -> dict[str, object]:
     """Select pending pairs only after the job lock is held, then process and save them."""
     pairs = store.get_pending_pairs(job_id, limit=settings.batch_size)
     if not pairs:
