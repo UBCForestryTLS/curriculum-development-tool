@@ -62,9 +62,9 @@ def model_calls(client, monkeypatch):
     # Keep timing predictable here; the runner tests cover reaching the time cutoff.
     monkeypatch.setattr("app.batch_runner.monotonic", lambda: 0.0)
 
-    def reply(prompt):
+    def reply(prompt, *, system_prompt):
         # Only replace the model's answer. The route, prompt, parser and storage still run.
-        pair = json.loads(prompt[prompt.index("{"):])
+        pair = json.loads(prompt)
         return json.dumps({
             "id": pair["id"],
             "is_mapped": True,
@@ -375,7 +375,7 @@ def test_run_resumes_batches_and_keeps_finished_jobs_unchanged(client, job_paylo
     created = client.post("/jobs", json=job_payload).json()
     path = f"/jobs/{job_payload['job_id']}/run"
     if invalid_response:
-        model_calls.side_effect = lambda prompt: "not JSON"
+        model_calls.side_effect = lambda prompt, *, system_prompt: "not JSON"
 
     # Six pairs need two requests with our test limit of four. Both return saved public progress.
     for count in (4, 6):
@@ -484,7 +484,7 @@ def test_run_preserves_results_and_can_resume_after_a_service_failure(
     path = f"/jobs/{job_payload['job_id']}/run"
     original_reply = model_calls.side_effect
 
-    def fail_second_call(prompt):
+    def fail_second_call(prompt, *, system_prompt):
         if model_calls.call_count == 2:
             if error_code == "timeout":
                 raise ReadTimeoutError(endpoint_url="https://private-model-details.invalid")
@@ -492,7 +492,7 @@ def test_run_preserves_results_and_can_resume_after_a_service_failure(
                 "Error": {"Code": error_code, "Message": "private-model-details"},
                 "ResponseMetadata": {"HTTPStatusCode": http_status},
             }, "Converse")
-        return original_reply(prompt)
+        return original_reply(prompt, system_prompt=system_prompt)
 
     # The first answer is saved before the second request fails. The HTTP error must not reset it.
     model_calls.side_effect = fail_second_call

@@ -69,6 +69,7 @@ def test_client_uses_the_bedrock_region_without_automatic_retries(bedrock):
 def test_generate_text_sends_the_expected_request_and_returns_only_the_answer(bedrock, stubber):
     expected_request = {
         "modelId": "configured-test-model",
+        "system": [{"text": "Return a single JSON object."}],
         "messages": [
             {
                 "role": "user",
@@ -84,7 +85,10 @@ def test_generate_text_sends_the_expected_request_and_returns_only_the_answer(be
     ])
     stubber.add_response("converse", response, expected_request)
 
-    assert bedrock.generate_text("Compare these learning outcomes.") == "Example answer."
+    answer = bedrock.generate_text(
+        "Compare these learning outcomes.", system_prompt="Return a single JSON object."
+    )
+    assert answer == "Example answer."
 
 
 @pytest.mark.parametrize("prompt", ["", " \n\t "])

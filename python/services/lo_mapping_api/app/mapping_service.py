@@ -1,5 +1,5 @@
 from app.bedrock_client import BedrockClient
-from app.mapping_prompt import MappingScaleOption, build_mapping_prompt
+from app.mapping_prompt import MAPPING_SYSTEM_PROMPT, MappingScaleOption, build_mapping_prompt
 from app.mapping_response import MappingResult, parse_mapping_response
 
 
@@ -24,7 +24,7 @@ def map_pair(
         plo_text=plo_text,
         mapping_scales=mapping_scales,
     )
-    response_text = bedrock_client.generate_text(prompt)
+    response_text = bedrock_client.generate_text(prompt, system_prompt=MAPPING_SYSTEM_PROMPT)
 
     return parse_mapping_response(
         response_text,

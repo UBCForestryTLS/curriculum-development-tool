@@ -5,7 +5,7 @@ import pytest
 from botocore.exceptions import ClientError, ReadTimeoutError
 
 from app.bedrock_client import BedrockClient, BedrockResponseError
-from app.mapping_prompt import build_mapping_prompt
+from app.mapping_prompt import MAPPING_SYSTEM_PROMPT, build_mapping_prompt
 from app.mapping_response import MappingResponseError
 from app.mapping_service import map_pair
 
@@ -68,7 +68,9 @@ def test_map_pair_sends_the_prompt_once_and_returns_the_validated_result(
 
     result = map_pair(**pair_inputs, bedrock_client=bedrock)
 
-    bedrock.generate_text.assert_called_once_with(build_mapping_prompt(**pair_inputs))
+    bedrock.generate_text.assert_called_once_with(
+        build_mapping_prompt(**pair_inputs), system_prompt=MAPPING_SYSTEM_PROMPT
+    )
     assert result == {
         "id": "clo-21__plo-34",
         "is_mapped": is_mapped,

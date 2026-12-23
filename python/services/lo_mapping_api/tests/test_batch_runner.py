@@ -35,9 +35,9 @@ def settings():
     return BatchSettings(_env_file=None, LO_MAPPING_BATCH_SIZE=4, LO_MAPPING_CONCURRENCY=2)
 
 
-def model_reply(prompt, labels=("FOUND", "APPLY")):
+def model_reply(prompt, labels=("FOUND", "APPLY"), *, system_prompt=None):
     # Read the pair from the real prompt so each fake answer belongs to the right request.
-    pair = json.loads(prompt[prompt.index("{"):])
+    pair = json.loads(prompt)
     return json.dumps({
         "id": pair["id"],
         "is_mapped": bool(labels),
@@ -59,7 +59,7 @@ def test_batches_respect_limits_and_resume_saved_progress(store, job_request, se
     barrier, lock = Barrier(concurrency, timeout=5), Lock()
     active = peak = 0
 
-    def concurrent_reply(prompt):
+    def concurrent_reply(prompt, *, system_prompt):
         nonlocal active, peak
         with lock:
             active += 1
@@ -106,8 +106,8 @@ def test_matches_no_matches_and_invalid_answers_have_separate_counts(
 ):
     settings.batch_size = 6
 
-    def mixed_reply(prompt):
-        pair = json.loads(prompt[prompt.index("{"):])
+    def mixed_reply(prompt, *, system_prompt):
+        pair = json.loads(prompt)
         if pair["id"].endswith("plo-34"):
             if isinstance(bad_answer, Exception):
                 raise bad_answer
@@ -154,7 +154,7 @@ def test_setup_failure_releases_lock_before_any_model_calls(store, job_request, 
 def test_storage_failure_collects_active_calls_and_can_resume(store, job_request, settings, bedrock):
     barrier = Barrier(2, timeout=5)
 
-    def concurrent_reply(prompt):
+    def concurrent_reply(prompt, *, system_prompt):
         barrier.wait()
         return model_reply(prompt)
 

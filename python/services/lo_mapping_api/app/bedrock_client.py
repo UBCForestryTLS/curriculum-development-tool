@@ -26,14 +26,14 @@ class BedrockClient:
             )
         self.client = client
 
-    def generate_text(self, prompt: str) -> str:
+    def generate_text(self, prompt: str, *, system_prompt: str | None = None) -> str:
         """Return the model's answer. Mapping JSON is validated separately by the caller."""
         if not prompt.strip():
             raise ValueError("Bedrock prompt must not be blank.")
 
         response = self.client.converse(
             modelId=self.model_id,
-
+            system=[{"text": system_prompt}] if system_prompt else [],
             messages=[
                 {
                     "role": "user",
@@ -43,7 +43,6 @@ class BedrockClient:
             ],
             # Use temperature 0 for more consistent mapping answers; keep the same output limit.
             inferenceConfig={"maxTokens": 1500, "temperature": 0},
-
         )
 
         #see https://docs.aws.amazon.com/bedrock/latest/userguide/response-structure.html for the response structure
