@@ -137,13 +137,8 @@ def run_job_batch(job_id: UUID) -> dict[str, object]:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Mapping job not found.",
         ) from None
-    except MappingJobNotReadyError:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Mapping job is not ready for processing.",
-        ) from None
-    except MappingJobLockError as error:
-        # Laravel can check saved progress and retry later; don't start overlapping work.
+    except (MappingJobNotReadyError, MappingJobLockError) as error:
+        # Give job creation or the active batch time to finish before Laravel checks again.
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={"message": str(error), "action": "wait"},

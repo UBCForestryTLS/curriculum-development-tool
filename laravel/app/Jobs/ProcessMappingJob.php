@@ -184,8 +184,7 @@ class ProcessMappingJob implements ShouldQueue
         if ($exception->action === 'retry' && $this->failureCount < count(self::RETRY_DELAYS)) {
             return self::RETRY_DELAYS[$this->failureCount++];
         }
-        // An API lock conflict isn't an infrastructure failure. Give the active batch time to finish,
-        // but stop after six waits if it still hasn't progressed. Each execution checks progress first.
+        // Give job setup or the active batch time to finish, but stop after six waits without progress.
         if ($exception->action === 'wait' && $this->lockWaitCount < self::MAX_LOCK_WAITS) {
             $this->lockWaitCount++;
 
@@ -207,16 +206,23 @@ class ProcessMappingJob implements ShouldQueue
 
         $finished = in_array($progress['status'], ['completed', 'failed'], true);
         $finishedPairs = $progress['processed_pairs'] + $progress['errored_pairs'];
+        $pairsReady = $progress['pairs_ready'] ?? null;
         if ($progress['job_id'] !== $job->job_id
             || ($progress['retry_of_job_id'] ?? null) !== $job->retry_of_job_id
             || ($progress['course_id'] ?? null) !== (int) $job->course_id
             || ($progress['program_id'] ?? null) !== (int) $job->program_id
             || ($progress['total_pairs'] ?? null) !== $job->total_pairs
-            || ($progress['pairs_ready'] ?? null) !== true
+            || !is_bool($pairsReady)
+            || (!$pairsReady && ($progress['status'] !== 'pending' || $finishedPairs !== 0))
             || $progress['mapped_pairs'] > $progress['processed_pairs']
             || $finishedPairs > $job->total_pairs
             || ($finished && $finishedPairs !== $job->total_pairs)) {
             throw new MappingApiException('Mapping API returned invalid progress.');
+        }
+
+        // The status check can succeed while the API is still saving the pairs.
+        if (!$pairsReady) {
+            throw new MappingApiException('Mapping job is not ready for processing.', 'wait');
         }
 
         // API status "failed" means processing finished with pair errors. Import those too.

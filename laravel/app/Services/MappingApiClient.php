@@ -100,8 +100,8 @@ class MappingApiClient
              * - 503 with detail.action: use the API's retry/stop instruction first. Our API
              *   uses 503 for both temporary failures and setup problems, such as missing AWS
              *   permissions. Retrying a setup problem won't fix it.
-             * - 409 with action=wait: another batch holds the job lock. Wait and check progress
-             *   before trying again, so we don't start overlapping work.
+             * - 409 with action=wait: the API is still setting up the pairs or another batch
+             *   holds the job lock. Wait and check progress before trying again.
              * - Otherwise, retry 408 (request timeout), 429 (too many requests), 500 (server
              *   error), 502 (bad upstream response), 503 (service unavailable) and 504 (gateway
              *   timeout). These may be temporary, and gateway errors may not include our JSON.

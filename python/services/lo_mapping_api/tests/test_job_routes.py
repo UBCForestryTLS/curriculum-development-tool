@@ -447,7 +447,7 @@ def test_locked_job_rejects_another_batch_but_still_allows_reads(client, table, 
     ("state", "status_code", "detail"),
     [
         ("missing", 404, "Mapping job not found."),
-        ("not_ready", 409, "Mapping job is not ready for processing."),
+        ("not_ready", 409, {"message": "Mapping job is not ready for processing.", "action": "wait"}),
     ],
 )
 def test_run_rejects_unavailable_jobs_before_model_calls(

@@ -304,6 +304,27 @@ class ProcessMappingJobTest extends TestCase
         Http::assertSentCount(4);
     }
 
+    public function test_worker_waits_until_the_pairs_are_ready_before_running_again(): void
+    {
+        $job = $this->createMappingJob('in_progress');
+        $ready = $this->jobSummary($job, 'pending');
+        Http::fakeSequence()->push($ready)->push(['detail' => ['action' => 'wait']], 409)
+            ->push([...$ready, 'pairs_ready' => false])
+            ->push($ready)->push($this->jobSummary($job, 'completed', processed: 2, mapped: 1));
+
+        ProcessMappingJob::dispatch($job->job_id);
+        $this->runWorker();
+        $this->advanceToNextAttempt(15);
+        $this->runWorker();
+        // The pairs still aren't ready, so only the status check should have gone through.
+        Http::assertSentCount(3);
+        $this->advanceToNextAttempt(15);
+        $this->runWorker();
+
+        $this->assertSame('importing', $job->fresh()->status);
+        Http::assertSentCount(5);
+    }
+
     #[TestWith([[503, 503, 503], [5, 10]])]
     #[TestWith([[409, 409, 409, 409, 409, 409, 409], [15, 15, 15, 15, 15, 15]])]
     #[TestWith([[503, 409, 503, 409, 503], [5, 15, 10, 15]])]
