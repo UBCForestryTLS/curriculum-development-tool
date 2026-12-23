@@ -295,7 +295,7 @@ def test_storage_failures_return_503_without_exposing_details(
 
 @pytest.mark.parametrize(
     ("state", "status_code"),
-    [("failed", 200), ("missing", 404), ("pending", 409), ("completed", 409), ("same-id", 409), ("used-id", 409)],
+    [("failed", 200), ("pending", 409), ("completed", 409), ("same-id", 409), ("used-id", 409)],
 )
 @pytest.mark.parametrize("with_fallback", [False, True])
 def test_retry_route_uses_available_source_and_rejects_conflicts(
@@ -303,16 +303,15 @@ def test_retry_route_uses_available_source_and_rejects_conflicts(
 ):
     store = MappingJobStore(table)
     source_id, retry_id = str(job_request.job_id), str(uuid4())
-    if state != "missing":
-        store.create(job_request)
-        if state != "pending":
-            for pair in store.get_pairs(source_id):
-                ids = (pair["clo_id"], pair["plo_id"])
-                if ids == (21, 34) and state != "completed":
-                    store.save_pair_error(source_id, *ids, error="Invalid response.")
-                else:
-                    store.save_pair_result(source_id, *ids, mapping_scale_ids=[], explanation="No match.")
-            store.finish_if_complete(source_id)
+    store.create(job_request)
+    if state != "pending":
+        for pair in store.get_pairs(source_id):
+            ids = (pair["clo_id"], pair["plo_id"])
+            if ids == (21, 34) and state != "completed":
+                store.save_pair_error(source_id, *ids, error="Invalid response.")
+            else:
+                store.save_pair_result(source_id, *ids, mapping_scale_ids=[], explanation="No match.")
+        store.finish_if_complete(source_id)
     if state == "same-id":
         retry_id = source_id
     elif state == "used-id":
@@ -326,17 +325,33 @@ def test_retry_route_uses_available_source_and_rejects_conflicts(
         body["fallback_inputs"] = {**retry_body["fallback_inputs"], "job_id": retry_id}
     response = client.post(f"/jobs/{source_id}/retry", json=body)
 
-    if state == "missing" and with_fallback:
-        status_code = 200
     assert response.status_code == status_code
     if status_code == 200:
         assert response.json()["retry_of_job_id"] == source_id
         # When the source still exists, its failures take priority over the supplied fallback.
-        assert response.json()["total_pairs"] == (2 if state == "missing" else 1)
+        assert response.json()["total_pairs"] == 1
         assert client.get(f"/jobs/{retry_id}").json() == response.json()
     else:
         # Rejected requests must leave both existing jobs and pair outcomes alone.
         assert table.scan()["Items"] == before
+
+
+def test_retry_requires_fallback_inputs_when_source_job_is_missing(client, table, job_payload, retry_body):
+    source_id = job_payload["job_id"]
+    retry_id = retry_body["job_id"]
+    path = f"/jobs/{source_id}/retry"
+    before = table.scan()["Items"]
+
+    response = client.post(path, json={"job_id": retry_id})
+    assert response.status_code == 404
+    assert table.scan()["Items"] == before
+
+    # Laravel can still retry the two failed pairs using its saved inputs.
+    response = client.post(path, json=retry_body)
+    assert response.status_code == 200
+    assert response.json()["retry_of_job_id"] == source_id
+    assert response.json()["total_pairs"] == 2
+    assert client.get(f"/jobs/{retry_id}").json() == response.json()
 
 
 @pytest.mark.parametrize("body", [{}, {"job_id": "not-a-uuid"}, {"job_id": str(uuid4()), "status": "completed"}])
@@ -433,8 +448,13 @@ def test_locked_job_rejects_another_batch_but_still_allows_reads(client, table, 
     assert store.get(job_id)["batch_lock_token"] == token
 
     # Reads stay available and must not expose the internal lock fields.
-    assert client.get(f"/jobs/{job_id}").json() == progress
-    assert client.get(f"/jobs/{job_id}/results").json() == results
+    locked_progress = client.get(f"/jobs/{job_id}").json()
+    locked_results = client.get(f"/jobs/{job_id}/results").json()
+    for data in (locked_progress, locked_results):
+        assert "batch_lock_token" not in data
+        assert "batch_lock_expires_at" not in data
+    assert locked_progress == progress
+    assert locked_results == results
 
     assert store.release_batch_lock(job_id, token)
     resumed = client.post(f"/jobs/{job_id}/run")

@@ -51,7 +51,7 @@ def assert_unauthorized(response):
 
 
 @pytest.mark.parametrize("lowercase_headers", [False, True])
-def test_valid_credentials_provide_only_the_verified_key_id(client, api_headers, lowercase_headers):
+def test_auth_returns_only_the_key_id_regardless_of_header_casing(client, api_headers, lowercase_headers):
     headers = api_headers
     if lowercase_headers:
         headers = {name.lower(): value for name, value in headers.items()}

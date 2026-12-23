@@ -151,7 +151,9 @@ def test_setup_failure_releases_lock_before_any_model_calls(store, job_request, 
     assert "batch_lock_token" not in store.get(job_request.job_id)
 
 
-def test_storage_failure_collects_active_calls_and_can_resume(store, job_request, settings, bedrock):
+def test_batch_saves_concurrent_result_and_next_batch_retries_unsaved_pair(
+    store, job_request, settings, bedrock
+):
     barrier = Barrier(2, timeout=5)
 
     def concurrent_reply(prompt, *, system_prompt):
@@ -178,7 +180,8 @@ def test_storage_failure_collects_active_calls_and_can_resume(store, job_request
     assert store.get(job_request.job_id)["processed_pairs"] == 1
     assert "batch_lock_token" not in store.get(job_request.job_id)
 
-    # After storage recovers, only the five unsaved pairs should need another attempt.
+    # Once storage recovers, the next batch retries the pair we couldn't save and maps
+    # the four pairs we hadn't started. That's 7 calls in total (2 initial + 1 retry + 4 new).
     bedrock.generate_text.side_effect = model_reply
     settings.batch_size = 6
     finished = runner.run_batch(job_request.job_id, store=store, bedrock_client=bedrock, settings=settings)
