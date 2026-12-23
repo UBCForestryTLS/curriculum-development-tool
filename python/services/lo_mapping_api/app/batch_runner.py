@@ -122,7 +122,8 @@ def _run_locked_batch(job_id, job, store, bedrock_client, settings, deadline, lo
     failure = None
     with ThreadPoolExecutor(max_workers=min(settings.concurrency, len(pairs))) as executor:
         while True:
-            # Queue only active work, so unused pairs stay pending when the budget runs out.
+            # Limit in_flight to one future per worker so extra pairs don't queue up
+            # waiting for a free worker. They stay pending if we run out of time.
             while (
                 failure is None
                 and len(in_flight) < settings.concurrency
