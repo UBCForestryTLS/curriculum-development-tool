@@ -58,6 +58,7 @@ def run_batch(
     if job["status"] not in ("pending", "in_progress"):
         return job
     try:
+        # Laravel sends the job ID. We generate the token when we acquire the lock.
         lock_token = store.acquire_batch_lock(job_id)
     except MappingJobLockError:
         # Another batch may have finished between our first read and claiming the lock.
@@ -68,10 +69,13 @@ def run_batch(
     try:
         progress = _run_locked_batch(job_id, job, store, bedrock_client, settings, deadline, lock_token)
     finally:
-        # The runner collects active calls before reaching here. On failure, release too;
-        # if the process dies or storage is unavailable, the expiry allows a later retry.
+        # Even if processing fails, try to release our lock. DynamoDB only removes it
+        # if the token still matches, so we can't release a newer batch's lock.
+        # If we can't reach DynamoDB, the lock will eventually expire.
         store.release_batch_lock(job_id, lock_token)
-    # These fields are internal coordination details, not part of the returned progress.
+
+    # Laravel doesn't need the lock details, even if another batch now holds the lock.
+    # These calls only update our local copy of the progress.
     progress.pop("batch_lock_token", None)
     progress.pop("batch_lock_expires_at", None)
     return progress
