@@ -33,7 +33,7 @@ class ApiKeyStore:
 
         # This table requires both pk and sk, so the sort key cannot be None.
         # We use METADATA as a fixed value for each API key's single record.
-        return {"pk": f"API_KEY#{key_id}", "sk": "METADATA"}
+        return {"pk": f"API_KEY#{key_id.strip()}", "sk": "METADATA"}
 
     def create(self, credentials: ApiKeyCredentials) -> dict[str, str]:
         """Save a new credential's hash and return the stored record."""
