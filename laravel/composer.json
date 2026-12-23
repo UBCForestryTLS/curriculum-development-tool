@@ -84,9 +84,12 @@
             "php artisan migrate:fresh --seed --env=testing",
             "php artisan test --exclude-group=ai-suggestions-e2e --exclude-group=text-extraction-e2e --exclude-group=program-reports-browser --exclude-group=mapping-jobs-browser"
         ],
-        "test:mapping-jobs-browser": [
+        "test:mapping-jobs": [
             "Composer\\Config::disableProcessTimeout",
             "php scripts/check-test-db.php",
+            "php vendor/bin/pest tests/Feature/MappingJob*Test.php tests/Feature/ProcessMappingJobTest.php tests/Unit/MappingApiClientTest.php",
+            "npx playwright install chromium",
+            "npm run build",
             "php artisan test --group=mapping-jobs-browser"
         ],
         "test:program-reports-browser": [

@@ -267,17 +267,13 @@ composer test
 
 *To run the program report browser tests, please check [laravel/tests/Browser/ProgramReports/README.md](../laravel/tests/Browser/ProgramReports/README.md) for setup and running instructions.*
 
-For the new mapping workflow, run these from `laravel/` with dependencies installed and a migrated, seeded test database in `.env.testing`:
+To run the mapping job tests, install the dependencies and make sure the test database in `.env.testing` is migrated and seeded. Stop the Vite dev server so the browser tests use the built assets, then run this from `laravel/`.
 
 ```bash
-php scripts/check-test-db.php
-php vendor/bin/pest tests/Feature/MappingJob*Test.php tests/Feature/ProcessMappingJobTest.php tests/Unit/MappingApiClientTest.php
-npx playwright install chromium
-npm run build
-composer test:mapping-jobs-browser
+composer test:mapping-jobs
 ```
 
-Stop the Vite dev server before the browser tests so they use the built assets. These tests simulate processing and use the real Laravel routes. No mapping API, queue worker or AWS access is needed. Test data is rolled back after each test.
+This checks the test database connection, runs the mapping unit and feature tests, installs Chromium if needed, builds the frontend and runs the browser tests. The browser tests use the real Laravel routes with simulated processing. No mapping API, queue worker or AWS access is needed. Test data is rolled back after each test.
 
 ## Python Setup
 
