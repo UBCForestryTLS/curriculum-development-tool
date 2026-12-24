@@ -69,6 +69,34 @@ function finishMappingBrowserJob(MappingJob $job, ?int $failedPloId = null): voi
     $job->update(['status' => $errors === 0 ? 'completed' : 'failed']);
 }
 
+it('shows manual mapping and AI suggestion controls to course editors', function () {
+    $this->user->courses()->updateExistingPivot($this->course->course_id, ['permission' => 2]);
+    $modal = '#AiSuggestionConfirmation'.$this->course->course_id.$this->program->program_id;
+    $page = visit($this->wizardUrl);
+    $page->click($this->programToggle)
+        ->assertVisible('[id^="buttonManualMap"]')
+        ->assertVisible('form:has(#mappingOptions-'.$this->suffix.') button[type="submit"]')
+        ->assertVisible('#buttonAISuggestionCenter-'.$this->suffix)
+        ->click('#buttonAISuggestionCenter-'.$this->suffix)
+        ->assertVisible($modal.' .btn-success')
+        ->assertVisible($modal.' .btn-secondary');
+
+    // The retry button only shows up once a pair has failed.
+    $job = app(MappingJobCreator::class)->createOrGetActive($this->course, $this->program, $this->user);
+    finishMappingBrowserJob($job, $this->plos[1]->pl_outcome_id);
+    $page->refresh()->assertVisible('#aiRetryHeader-'.$this->suffix);
+});
+
+it('redirects course viewers to the summary without mapping controls', function () {
+    $this->user->courses()->updateExistingPivot($this->course->course_id, ['permission' => 3]);
+
+    visit($this->wizardUrl)
+        ->assertRoute('courseWizard.step7', ['course' => $this->course->course_id])
+        ->assertNotPresent('[id^="buttonManualMap"]')
+        ->assertNotPresent('[id^="buttonAISuggestion"]')
+        ->assertNotPresent('[id^="aiRetry"]');
+});
+
 it('starts mapping, follows progress and displays suggestions without selecting them', function () {
     $modal = '#AiSuggestionConfirmation'.$this->course->course_id.$this->program->program_id;
     $page = visit($this->wizardUrl);
