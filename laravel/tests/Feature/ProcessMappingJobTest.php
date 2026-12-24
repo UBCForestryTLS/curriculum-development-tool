@@ -70,16 +70,24 @@ class ProcessMappingJobTest extends TestCase
         $noMatch = $this->pairResult(['plo_id' => $this->ploIds[1], 'mapping_scales' => [], 'explanation' => 'No match.']);
         $thirdResult = $this->pairResult(['plo_id' => $thirdPlo->pl_outcome_id]);
         Http::fakeSequence()
+            // POST /jobs creates the job, then POST /jobs/{id}/run processes the first batch.
             ->push($this->jobSummary($job, 'pending'))
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
+            // GET /jobs/{id}/results returns the first mapped pair and a cursor.
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1)
                 + ['results' => [$mapped], 'next_cursor' => 'later-pairs'])
+
+            // GET /jobs/{id} checks progress before POST /jobs/{id}/run starts the second batch.
             ->push($this->jobSummary($job, 'in_progress', processed: 1, mapped: 1))
             ->push($this->jobSummary($job, 'in_progress', processed: 2, mapped: 2))
+            // GET /jobs/{id}/results picks up from the cursor. This page has no finished pairs yet.
             ->push($this->jobSummary($job, 'in_progress', processed: 2, mapped: 2)
                 + ['results' => [], 'next_cursor' => 'last-pairs'])
+
+            // GET /jobs/{id} checks progress again, then POST /jobs/{id}/run finishes the job.
             ->push($this->jobSummary($job, 'in_progress', processed: 2, mapped: 2))
             ->push($this->jobSummary($job, 'completed', processed: 3, mapped: 2))
+            // We call GET /jobs/{id}/results twice to read both pages from the start and catch any pairs we missed.
             ->push($this->jobSummary($job, 'completed', processed: 3, mapped: 2)
                 + ['results' => [$mapped], 'next_cursor' => 'later-pairs'])
             ->push($this->jobSummary($job, 'completed', processed: 3, mapped: 2)
