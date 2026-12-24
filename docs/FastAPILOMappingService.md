@@ -47,12 +47,16 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8004
 Make sure you have the AWS CLI and SAM CLI installed and Docker running. Sign in as shown in [Local setup](#local-setup) using a profile with access to deploy the dev stack. Run the following from `python/services/lo_mapping_api/`.
 
 ```bash
-./build.sh
-sam validate --lint --template-file .aws-sam/build/template.yaml --region ca-central-1
 aws sts get-caller-identity --profile "$AWS_PROFILE"
 ```
 
-Check that you're in the right AWS account before deploying. Lambda uses the settings in [template.yaml](../python/services/lo_mapping_api/template.yaml). Your local `.env` stays out of the build.
+Confirm the account and role are correct, then validate [template.yaml](../python/services/lo_mapping_api/template.yaml) and build the Lambda package.
+
+```bash
+sam validate --lint --template-file template.yaml --region ca-central-1 && ./build.sh
+```
+
+Lambda uses the settings in the template. Your local `.env` stays out of the build.
 
 By default, we use the existing `lo-mapping-dev` table in `ca-central-1` and call Qwen3 32B in `us-west-2`. Each batch processes up to 18 pairs with up to 3 concurrent Bedrock calls.
 
